@@ -918,10 +918,7 @@ async fn send_init_frames(
         return false;
     }
     let (cols, rows) = get_terminal_size();
-    if !timed_send(framed, Frame::Resize { cols, rows }, last_outbound_at).await {
-        return false;
-    }
-    true
+    timed_send(framed, Frame::Resize { cols, rows }, last_outbound_at).await
 }
 
 /// What gritty writes when it hands the terminal back to the local shell:
