@@ -61,7 +61,7 @@ pub(crate) async fn llm_report(
     out.push_str(primer.find("## ").map_or(primer, |i| &primer[i..]));
 
     // -- Environment ----------------------------------------------------------
-    let local_now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::system());
+    let local_now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
     out.push_str(&format!(
         "\n## Environment\n\n\
          - gritty version: {} ({})\n\

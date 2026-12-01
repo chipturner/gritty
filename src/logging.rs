@@ -15,7 +15,7 @@ struct LocalTimer;
 /// Write `ts` as `YYYY-MM-DDTHH:MM:SS.ffffff±HH:MM` in the local timezone.
 /// Split out from the trait impl so it is directly testable.
 fn write_local_timestamp(out: &mut impl std::fmt::Write, ts: jiff::Timestamp) -> std::fmt::Result {
-    let zoned = ts.to_zoned(jiff::tz::TimeZone::system());
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
     write!(out, "{}", zoned.strftime("%Y-%m-%dT%H:%M:%S.%6f%:z"))
 }
 

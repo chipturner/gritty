@@ -88,7 +88,7 @@ fn sanitize_path(name: &str) -> anyhow::Result<String> {
 /// overwrite each other and the file says when it was sent. A `receive -`
 /// never sees the name.
 fn stdin_wire_name(now: jiff::Timestamp) -> String {
-    now.to_zoned(jiff::tz::TimeZone::system()).strftime("stdin-%Y%m%d-%H%M%S").to_string()
+    now.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("stdin-%Y%m%d-%H%M%S").to_string()
 }
 
 struct DiscoveredSession {

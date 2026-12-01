@@ -402,7 +402,7 @@ pub(crate) fn format_timestamp(epoch_secs: u64) -> String {
     let Ok(ts) = jiff::Timestamp::from_second(epoch_secs as i64) else {
         return "-".to_string();
     };
-    ts.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string()
+    ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Parse a port spec: "PORT" or "LISTEN_PORT:TARGET_PORT".
