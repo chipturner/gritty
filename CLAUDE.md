@@ -86,7 +86,7 @@ SSH tunnel supervisor state machine: **[docs/tunnel-state-machine.md](docs/tunne
 ## Development Notes
 
 ### Live daemon safety
-The daemon on this machine serves **real, attached sessions** -- and it runs from this working tree, so after any rebuild `refresh` considers it stale. Never point a mutating command (`refresh`, `restart`, `kill-server`, `prune -y`, `server`) at the real socket dir: a "harmless" `gritty refresh local` run as a smoke test has killed 7 live sessions. For manual verification, sandbox first:
+A developer's own daemon may serve **real, attached sessions**, and restarting it kills them all. If it runs from this working tree, `refresh` considers it stale after any rebuild and restarts it. Never point a mutating command (`refresh`, `restart`, `kill-server`, `prune -y`, `server`) at the real socket dir, not even as a smoke test. For manual verification, sandbox first:
 
 ```bash
 export GRITTY_SOCKET_DIR=$(mktemp -d)   # every gritty invocation in this shell is now isolated
