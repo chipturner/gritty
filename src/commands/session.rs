@@ -17,7 +17,9 @@ const SESSION_TABLE_HEADERS: [&str; 11] =
 /// pick or reap a session. ID (names are the addressing handle), PTY, PID and
 /// the absolute Created timestamp are diagnostics -- with them the table ran
 /// ~130 columns wide on a real host -- and live behind `ls --full` / `--json`.
-const COMPACT_COLUMNS: [usize; 7] = [1, 2, 3, 4, 8, 9, 10];
+/// So do Client and Linger, because Status already says who holds a session
+/// when its name does not, and when a detached one expires.
+const COMPACT_COLUMNS: [usize; 5] = [1, 2, 3, 8, 10];
 
 fn table_headers(full: bool) -> Vec<&'static str> {
     select_columns(SESSION_TABLE_HEADERS, full)
@@ -1806,10 +1808,37 @@ pub(crate) async fn restart(
     Ok(())
 }
 
+/// Status column: who is attached, or how long ago a client was last here and
+/// when the daemon will reap the session.
+fn session_status(s: &gritty::protocol::SessionEntry, now: u64) -> String {
+    use super::util::{format_duration, format_duration_two_units, linger_remaining};
+
+    if s.shell_pid == 0 {
+        return "starting".to_string();
+    }
+    let presence_age = (s.last_heartbeat > 0).then(|| now.saturating_sub(s.last_heartbeat));
+    if s.attached {
+        let namespace = s.name.split_once('/').map(|(namespace, _)| namespace);
+        let name_shows_client = namespace == Some(s.client_name.as_str());
+        let holder = if s.client_name.is_empty() || name_shows_client {
+            String::new()
+        } else {
+            format!(" by {}", s.client_name)
+        };
+        let heartbeat =
+            presence_age.map(|ago| format!(" (heartbeat {ago}s ago)")).unwrap_or_default();
+        return format!("attached{holder}{heartbeat}");
+    }
+    let since = presence_age.map(|ago| format!(" {} ago", format_duration(ago)));
+    let expiry = linger_remaining(s, now)
+        .map(|secs| format!(", expires in {}", format_duration_two_units(secs)));
+    format!("detached{}{}", since.unwrap_or_default(), expiry.unwrap_or_default())
+}
+
 /// All eleven session-table columns (ID..Status) for one row, in
 /// [`SESSION_TABLE_HEADERS`] order; [`table_row`] narrows them for the default
-/// layout. Single-sourced so the "starting"/attached/heartbeat/detached status
-/// logic and column order cannot drift between `ls`, the dashboard, and prune.
+/// layout. Single-sourced so the column order cannot drift between `ls` and the
+/// session suggestions.
 ///
 /// `ambient_client_name` elides that prefix from the displayed NAME column so
 /// your own sessions read as `work` rather than `mylaptop/work`; pass an empty
@@ -1819,42 +1848,30 @@ fn session_status_cols(
     now: u64,
     ambient_client_name: &str,
 ) -> Vec<String> {
-    use super::util::{format_duration, format_idle, format_linger};
+    use super::util::{format_duration_two_units, format_idle};
 
     let name = if s.name.is_empty() {
         "-".to_string()
     } else {
         gritty::naming::display_session_name(&s.name, ambient_client_name).to_string()
     };
-    let (pty, pid, created, idle, status) = if s.shell_pid == 0 {
+    let (pty, pid, created, idle) = if s.shell_pid == 0 {
         let dash = || "-".to_string();
-        (dash(), dash(), dash(), dash(), "starting".to_string())
+        (dash(), dash(), dash(), dash())
     } else {
-        // Idle = time since terminal activity (PTY output / keystrokes).
-        // The status parenthetical = time since client presence (attach /
-        // heartbeat / detach). Both matter when deciding what to reap: a
-        // detached session running a build is idle by presence but not by
-        // activity.
-        let status = if s.attached {
-            if s.last_heartbeat > 0 {
-                let ago = now.saturating_sub(s.last_heartbeat);
-                format!("attached (heartbeat {ago}s ago)")
-            } else {
-                "attached".to_string()
-            }
-        } else if s.last_heartbeat > 0 {
-            format!("detached ({} ago)", format_duration(now.saturating_sub(s.last_heartbeat)))
-        } else {
-            "detached".to_string()
-        };
+        // Idle = time since terminal activity (PTY output / keystrokes), while
+        // Status reports time since client presence (attach / heartbeat /
+        // detach). Both matter when deciding what to reap: a detached session
+        // running a build is idle by presence but not by activity.
         (
             s.pty_path.clone(),
             s.shell_pid.to_string(),
             format_timestamp(s.created_at),
             format_idle(now, s.last_activity),
-            status,
         )
     };
+    let linger =
+        if s.linger_secs == 0 { "-".to_string() } else { format_duration_two_units(s.linger_secs) };
     vec![
         s.id.to_string(),
         name,
@@ -1865,16 +1882,17 @@ fn session_status_cols(
         pid,
         created,
         idle,
-        format_linger(s, now),
-        status,
+        linger,
+        session_status(s, now),
     ]
 }
 
 /// Order sessions for the `ls` table and flag which belong to the ambient
 /// client: own-namespace sessions first, then foreign sessions grouped by
-/// namespace, legacy unprefixed names last. The sort is stable so the server's
-/// id-order survives within each group. "Own" uses the same rule as the picker
-/// and name elision -- the wire name starts with `<ambient_client_name>/`.
+/// namespace, legacy unprefixed names last. Within a group, numbered slots come
+/// first in numeric order, then names alphabetically. "Own" uses the same rule
+/// as the picker and name elision -- the wire name starts with
+/// `<ambient_client_name>/`.
 fn order_sessions<'a>(
     sessions: &'a [gritty::protocol::SessionEntry],
     ambient_client_name: &str,
@@ -1885,8 +1903,12 @@ fn order_sessions<'a>(
         .map(|s| (s, !ambient_client_name.is_empty() && s.name.starts_with(&prefix)))
         .collect();
     ordered.sort_by_key(|(s, own)| {
-        let namespace = s.name.split_once('/').map(|(ns, _)| ns.to_string());
-        (!own, namespace.is_none(), namespace.unwrap_or_default())
+        let (namespace, short_name) = match s.name.split_once('/') {
+            Some((namespace, short_name)) => (Some(namespace), short_name),
+            None => (None, s.name.as_str()),
+        };
+        let slot_number = short_name.parse::<u64>().unwrap_or(u64::MAX);
+        (!own, namespace.is_none(), namespace, slot_number, short_name)
     });
     ordered
 }
@@ -2812,7 +2834,7 @@ mod tests {
         s.attached = true;
         s.last_heartbeat = 90;
         let cols = session_status_cols(&s, 100, "");
-        assert_eq!(cols[10], "attached (heartbeat 10s ago)");
+        assert_eq!(cols[10], "attached by laptop (heartbeat 10s ago)");
         assert_eq!(cols[6], "1234"); // pid
     }
 
@@ -2822,7 +2844,7 @@ mod tests {
         assert_eq!(session_status_cols(&s, 100, "")[10], "detached");
         let mut s2 = entry();
         s2.attached = true;
-        assert_eq!(session_status_cols(&s2, 100, "")[10], "attached");
+        assert_eq!(session_status_cols(&s2, 100, "")[10], "attached by laptop");
     }
 
     #[test]
@@ -2831,18 +2853,44 @@ mod tests {
         // heartbeat / detach time) reports how long ago that was.
         let mut s = entry();
         s.last_heartbeat = 10000 - 7200; // 2h before now
-        assert_eq!(session_status_cols(&s, 10000, "")[10], "detached (2h ago)");
+        assert_eq!(session_status_cols(&s, 10000, "")[10], "detached 2h ago");
     }
 
     #[test]
-    fn session_status_cols_linger_attached_and_detached() {
+    fn linger_column_is_the_configured_limit_in_both_states() {
         let mut s = entry();
         s.linger_secs = 1800;
-        s.attached = true;
-        assert_eq!(session_status_cols(&s, 100, "")[9], "30m");
-        s.attached = false;
         s.last_heartbeat = 100;
-        assert_eq!(session_status_cols(&s, 100 + 600, "")[9], "20m");
+        s.attached = true;
+        assert_eq!(column(&table_row(&s, 700, "", true), true, "Linger"), "30m");
+        s.attached = false;
+        assert_eq!(column(&table_row(&s, 700, "", true), true, "Linger"), "30m");
+        s.linger_secs = 5400;
+        assert_eq!(column(&table_row(&s, 700, "", true), true, "Linger"), "1h 30m");
+    }
+
+    #[test]
+    fn status_shows_when_a_detached_session_expires() {
+        let mut s = entry();
+        s.linger_secs = 4 * 86400;
+        s.last_heartbeat = 1000;
+        assert_eq!(session_status(&s, 1000 + 120), "detached 2m ago, expires in 3d 23h");
+        // The clock only runs while no client is attached.
+        s.attached = true;
+        assert_eq!(session_status(&s, 1000 + 120), "attached by laptop (heartbeat 120s ago)");
+    }
+
+    #[test]
+    fn status_names_the_client_only_when_the_session_name_does_not() {
+        let mut s = entry();
+        s.attached = true;
+        s.client_name = "laptop2".to_string();
+        s.name = "laptop2/work".to_string();
+        assert_eq!(session_status(&s, 100), "attached");
+        s.name = "mylaptop/work".to_string();
+        assert_eq!(session_status(&s, 100), "attached by laptop2");
+        s.last_heartbeat = 90;
+        assert_eq!(session_status(&s, 100), "attached by laptop2 (heartbeat 10s ago)");
     }
 
     #[test]
@@ -2885,10 +2933,7 @@ mod tests {
 
     #[test]
     fn compact_table_drops_diagnostic_columns() {
-        assert_eq!(
-            table_headers(false),
-            ["Name", "Cmd", "CWD", "Client", "Idle", "Linger", "Status"]
-        );
+        assert_eq!(table_headers(false), ["Name", "Cmd", "CWD", "Idle", "Status"]);
         assert_eq!(
             table_headers(true),
             [
@@ -2902,12 +2947,12 @@ mod tests {
         let compact = table_row(&s, 100, "mylaptop", false);
         assert_eq!(compact.len(), table_headers(false).len());
         assert_eq!(column(&compact, false, "Name"), "work");
-        assert_eq!(column(&compact, false, "Status"), "attached");
+        assert_eq!(column(&compact, false, "Status"), "attached by laptop");
         let full = table_row(&s, 100, "mylaptop", true);
         assert_eq!(full.len(), table_headers(true).len());
         assert_eq!(column(&full, true, "ID"), "3");
         assert_eq!(column(&full, true, "PID"), "1234");
-        assert_eq!(column(&full, true, "Status"), "attached");
+        assert_eq!(column(&full, true, "Status"), "attached by laptop");
     }
 
     #[test]
@@ -3030,7 +3075,7 @@ mod tests {
     #[test]
     fn order_sessions_groups_foreign_by_namespace() {
         // Foreign sessions interleaved by the server's id-order regroup by
-        // namespace; id-order survives within each namespace (stable sort).
+        // namespace, in name order.
         let sessions = vec![
             auto_entry("zeta/1", false),
             auto_entry("alpha/9", false),
@@ -3039,7 +3084,16 @@ mod tests {
         ];
         let ordered = order_sessions(&sessions, "mylaptop");
         let names: Vec<&str> = ordered.iter().map(|(s, _)| s.name.as_str()).collect();
-        assert_eq!(names, vec!["alpha/9", "alpha/2", "zeta/1", "zeta/0"]);
+        assert_eq!(names, vec!["alpha/2", "alpha/9", "zeta/0", "zeta/1"]);
+    }
+
+    #[test]
+    fn order_sessions_sorts_numbered_slots_numerically_before_names() {
+        let sessions =
+            ["titan/10", "titan/build", "titan/2", "titan/0"].map(|name| auto_entry(name, false));
+        let ordered = order_sessions(&sessions, "titan");
+        let names: Vec<&str> = ordered.iter().map(|(s, _)| s.name.as_str()).collect();
+        assert_eq!(names, ["titan/0", "titan/2", "titan/10", "titan/build"]);
     }
 
     #[test]

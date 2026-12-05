@@ -230,8 +230,8 @@ enum Command {
         #[arg(long, conflicts_with = "full")]
         json: bool,
 
-        /// Also show the diagnostic columns: session ID, PTY, shell PID, and
-        /// creation time
+        /// Also show the diagnostic columns: session ID, last client, PTY,
+        /// shell PID, creation time, and linger limit
         #[arg(long)]
         full: bool,
     },

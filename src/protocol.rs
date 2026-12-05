@@ -217,8 +217,8 @@ pub struct SessionEntry {
     /// `gritty ls` so stale sessions are easy to spot and reap.
     pub last_activity: u64,
     /// How long the session survives with zero attached clients before the
-    /// daemon reaps it (seconds; 0 = never). Drives the `Linger` column in
-    /// `gritty ls`.
+    /// daemon reaps it (seconds; 0 = never). Drives the `Linger` column and
+    /// the expiry countdown in `gritty ls`.
     pub linger_secs: u64,
 }
 

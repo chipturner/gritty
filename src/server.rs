@@ -298,7 +298,7 @@ impl SessionMetadata {
     /// Baseline the linger clock runs from: last client presence, or
     /// session creation if no client has ever been here (`-d` sessions,
     /// or the birth window before the first attach lands). Shared by the
-    /// reaper and `format_linger` so the `ls` column and the daemon agree.
+    /// reaper and `linger_remaining` so `ls` and the daemon agree.
     pub fn linger_baseline(last_heartbeat: u64, created_at: u64) -> u64 {
         last_heartbeat.max(created_at)
     }

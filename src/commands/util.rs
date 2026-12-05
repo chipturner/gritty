@@ -380,22 +380,33 @@ pub(crate) fn format_idle(now: u64, last_activity: u64) -> String {
 /// existing call sites and tests don't move.
 pub(crate) use gritty::parse_duration;
 
-/// Linger column value for `gritty ls`: `-` when the session never
-/// auto-reaps (linger == 0); the configured duration while a client is
-/// attached (clock not running); the remaining time once detached. Uses
-/// the same baseline as the daemon reaper
-/// ([`gritty::server::SessionMetadata::linger_baseline`]) so the column
-/// and the actual reap stay in lockstep.
-pub(crate) fn format_linger(s: &gritty::protocol::SessionEntry, now: u64) -> String {
-    if s.linger_secs == 0 {
-        return "-".to_string();
+/// Compact duration in its two largest units: "3d 23h", "1h 5m", "42s". For
+/// linger limits and countdowns, where [`format_duration`] shows 3d 23h as "3d".
+pub(crate) fn format_duration_two_units(secs: u64) -> String {
+    let (unit_secs, next_unit_secs) = match secs {
+        86400.. => (86400, 3600),
+        3600.. => (3600, 60),
+        _ => return format_duration(secs),
+    };
+    let remainder = secs % unit_secs;
+    if remainder < next_unit_secs {
+        return format_duration(secs);
     }
-    if s.attached {
-        return format_duration(s.linger_secs);
+    format!("{} {}", format_duration(secs), format_duration(remainder))
+}
+
+/// Seconds until the daemon reaps `s`, or `None` while nothing is counting
+/// down (a client is attached, or the session never auto-reaps). Uses the
+/// reaper's own baseline
+/// ([`gritty::server::SessionMetadata::linger_baseline`]) so `ls` and the
+/// actual reap agree.
+pub(crate) fn linger_remaining(s: &gritty::protocol::SessionEntry, now: u64) -> Option<u64> {
+    if s.attached || s.linger_secs == 0 {
+        return None;
     }
-    let last = gritty::server::SessionMetadata::linger_baseline(s.last_heartbeat, s.created_at);
-    let elapsed = now.saturating_sub(last);
-    format_duration(s.linger_secs.saturating_sub(elapsed))
+    let baseline = gritty::server::SessionMetadata::linger_baseline(s.last_heartbeat, s.created_at);
+    let elapsed = now.saturating_sub(baseline);
+    Some(s.linger_secs.saturating_sub(elapsed))
 }
 
 pub(crate) fn format_timestamp(epoch_secs: u64) -> String {
@@ -1532,29 +1543,24 @@ mod tests {
     }
 
     #[test]
-    fn format_linger_never_is_dash() {
-        assert_eq!(format_linger(&linger_entry(false, 100, 50, 0), 200), "-");
-        assert_eq!(format_linger(&linger_entry(true, 100, 50, 0), 200), "-");
+    fn format_duration_two_units_drops_smaller_units() {
+        assert_eq!(format_duration_two_units(42), "42s");
+        assert_eq!(format_duration_two_units(1800), "30m");
+        assert_eq!(format_duration_two_units(4 * 86400 - 120), "3d 23h");
+        assert_eq!(format_duration_two_units(86400 + 5), "1d");
     }
 
     #[test]
-    fn format_linger_attached_shows_configured_duration() {
-        assert_eq!(format_linger(&linger_entry(true, 100, 50, 1800), 200), "30m");
-    }
-
-    #[test]
-    fn format_linger_detached_shows_remaining() {
-        // Detached at t=100, linger 1800s, now t=400 -> 1500s left.
-        assert_eq!(format_linger(&linger_entry(false, 100, 50, 1800), 400), "25m");
-        // Past expiry clamps to 0s.
-        assert_eq!(format_linger(&linger_entry(false, 100, 50, 1800), 100 + 3000), "0s");
-    }
-
-    #[test]
-    fn format_linger_uses_created_at_when_never_attached() {
-        // last_heartbeat == 0 (never attached, e.g. `connect -d`): clock
-        // runs from created_at, mirroring the daemon reaper.
-        assert_eq!(format_linger(&linger_entry(false, 0, 1000, 1800), 1000 + 600), "20m");
+    fn linger_remaining_runs_from_last_presence_or_creation() {
+        assert_eq!(linger_remaining(&linger_entry(false, 100, 50, 1800), 400), Some(1500));
+        // Never attached (`connect -d`): the clock runs from creation.
+        assert_eq!(linger_remaining(&linger_entry(false, 0, 1000, 1800), 1600), Some(1200));
+        // Past expiry clamps to zero.
+        assert_eq!(linger_remaining(&linger_entry(false, 100, 50, 1800), 9000), Some(0));
+        // linger 0 = never reaped.
+        assert_eq!(linger_remaining(&linger_entry(false, 100, 50, 0), 400), None);
+        // Attached: the clock is not running.
+        assert_eq!(linger_remaining(&linger_entry(true, 100, 50, 1800), 400), None);
     }
 
     #[test]

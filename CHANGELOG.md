@@ -8,6 +8,12 @@ protocol interoperate with their neighbors.
 
 ## Unreleased
 
+- **`ls` says when a detached session expires.** `Status` now reads
+  `detached 2m ago, expires in 3d 23h`. The `Linger` column used to show the
+  limit for attached sessions and the time left for detached ones; it is now
+  always the limit, and it moved to `--full`. `Client` moved there too, and
+  `Status` names the client (`attached by laptop2`) when the session's name
+  does not. Sessions are listed in name order within each client.
 - **Agent forwarding can stop when you walk away.** A new
   `agent-idle-timeout` config key (per host or in `[defaults]`, e.g.
   `"10m"`) makes an attached `-A` client refuse agent requests once you
