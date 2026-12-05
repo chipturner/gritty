@@ -246,8 +246,8 @@ pub struct SessionMetadata {
     pub shell_pid: AtomicU32,
     pub created_at: u64,
     pub attached: AtomicBool,
-    /// Epoch seconds of the last proof of client presence: attach, heartbeat
-    /// Ping, or detach. Distinct from `last_activity` -- this answers "when
+    /// Epoch seconds of the last proof of client presence: attach, any
+    /// frame from the client, or detach. Distinct from `last_activity` -- this answers "when
     /// was a client last here?", not "is anything happening in there?".
     pub last_heartbeat: AtomicU64,
     /// Epoch seconds of the last terminal activity (PTY output or client
@@ -276,7 +276,7 @@ impl SessionMetadata {
         self.last_activity.store(epoch_now(), Ordering::Relaxed);
     }
 
-    /// Record client presence (attach, heartbeat, detach) at the current
+    /// Record client presence (attach, client frame, detach) at the current
     /// wall-clock time.
     pub fn touch_presence(&self) {
         self.last_heartbeat.store(epoch_now(), Ordering::Relaxed);
@@ -1217,9 +1217,6 @@ impl ServerRelay<'_> {
                 }
             }
             Some(Ok(Frame::Ping)) => {
-                if let Some(meta) = self.metadata_slot.get() {
-                    meta.touch_presence();
-                }
                 let _ = send_framed_timed(framed, Frame::Pong).await;
             }
             Some(Ok(Frame::AgentForward)) => {
@@ -2601,6 +2598,13 @@ pub async fn run(
                     biased;
                     frame = framed.next() => {
                         last_client_frame_at = tokio::time::Instant::now();
+                        // Any frame counts, because a client that is busy
+                        // sending does not ping.
+                        if let Some(Ok(_)) = &frame
+                            && let Some(meta) = relay.metadata_slot.get()
+                        {
+                            meta.touch_presence();
+                        }
                         if matches!(&frame, Some(Ok(Frame::DiagRequest))) {
                             let text = format_server_diag(
                                 &history, &alt_screen, &scrollback, &relay, &managed,

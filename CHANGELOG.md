@@ -14,6 +14,10 @@ protocol interoperate with their neighbors.
   always the limit, and it moved to `--full`. `Client` moved there too, and
   `Status` names the client (`attached by laptop2`) when the session's name
   does not. Sessions are listed in name order within each client.
+- **Fixed: `ls` showed an old heartbeat for a session in active use.** Only
+  idle pings reset the `heartbeat 12s ago` age, and a client does not ping
+  while you type. Anything the client sends now resets it. The daemon needs
+  the new build.
 - **Agent forwarding can stop when you walk away.** A new
   `agent-idle-timeout` config key (per host or in `[defaults]`, e.g.
   `"10m"`) makes an attached `-A` client refuse agent requests once you

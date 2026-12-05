@@ -1213,6 +1213,25 @@ async fn metadata_tracks_activity_and_presence() {
     let _ = timeout(Duration::from_secs(3), server).await;
 }
 
+/// The client pings only when it has sent nothing for a while, so typing has to
+/// count as presence too.
+#[tokio::test]
+async fn keystrokes_count_as_client_presence() {
+    let (_tx, mut framed, server, meta) = setup_session().await;
+    wait_for_shell(&mut framed).await;
+    settle(&mut framed).await;
+
+    let m = meta.get().expect("metadata should be set");
+    m.last_heartbeat.store(0, Ordering::Relaxed);
+    framed.send(Frame::Data(Bytes::from("echo TYPED:$((41+1))\n"))).await.unwrap();
+    read_until_contains(&mut framed, "TYPED:42", Duration::from_secs(5)).await;
+    let presence = m.last_heartbeat.load(Ordering::Relaxed);
+    assert!(presence > 0, "a keystroke should record client presence");
+
+    let _ = framed.send(Frame::Data(Bytes::from("exit\n"))).await;
+    let _ = timeout(Duration::from_secs(3), server).await;
+}
+
 #[tokio::test]
 async fn env_vars_forwarded() {
     let (_tx, mut framed, server, _meta) =
