@@ -316,6 +316,9 @@ pub(crate) async fn connect_or_start(
             // `.dest` sidecar, falling back to the config-implied destination
             // (first `[host.<name>] aliases` entry), then the name itself.
             let destination = gritty::connect::resolve_destination(host, config_dest.as_deref());
+            // The tunnel may be down only because its supervisor is waiting
+            // out a backoff, which `tunnel-create` would then wait out too.
+            gritty::connect::kick_all_tunnels();
             ui::status(&format!("starting tunnel {host}..."));
             // Replay any persisted CLI -o options so a reboot/respawn doesn't
             // silently lose a ProxyJump/IdentityFile/Port.

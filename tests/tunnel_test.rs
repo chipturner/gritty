@@ -26,6 +26,8 @@ use common::{GRITTY, require_socat, stderr};
 
 const WAIT: Duration = Duration::from_secs(15);
 const NAME: &str = "fakehost";
+/// A second tunnel, for tests about what one tunnel's events do to another.
+const OTHER_NAME: &str = "otherhost";
 /// The supervisor's `PROBE_INTERVAL` plus slack.
 const PROBE_TICK_WAIT: Duration = Duration::from_secs(40);
 
@@ -265,7 +267,9 @@ impl Drop for Fixture {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = self.gritty(&["tunnel-destroy", NAME]);
+        for name in [NAME, OTHER_NAME] {
+            let _ = self.gritty(&["tunnel-destroy", name]);
+        }
         let _ = self.gritty(&["kill-server", "local"]);
         // A background supervisor (or its bridge) that outlived tunnel-destroy.
         for pid_file in [self.sidecar("pid"), self.fake.join("bridge.pid")] {
@@ -555,4 +559,56 @@ fn an_ssh_that_never_binds_its_socket_is_replaced() {
     fx.set_mode("ok");
     fx.wait_logged_after(0, "ssh never bound its tunnel socket", Duration::from_secs(25));
     fx.wait_status("healthy");
+}
+
+#[test]
+fn a_kick_restarts_the_backoff() {
+    require_socat();
+    let mut fx = Fixture::new();
+    fx.create_foreground();
+    fx.set_mode("spawn-fail");
+    fx.kill_bridge();
+    fx.wait_logged("respawn: sleeping 4s (backoff)");
+
+    let logged_before_kick = fx.all_logs().len();
+    fs::write(fx.sidecar("kick"), "").unwrap();
+    fx.wait_logged_after(logged_before_kick, "client kick received during backoff", WAIT);
+    fx.wait_logged_after(logged_before_kick, "respawn: sleeping", WAIT);
+
+    let logs = fx.all_logs();
+    let first_wait_after_kick =
+        logs[logged_before_kick..].lines().find(|line| line.contains("respawn: sleeping"));
+    assert!(first_wait_after_kick.unwrap().contains("sleeping 2s"), "{}", fx.diagnostics());
+}
+
+#[test]
+fn connect_kicks_every_tunnel_waiting_in_backoff() {
+    require_socat();
+    let mut fx = Fixture::new();
+    fx.create_foreground();
+    let bridge = fx.bridge_pid();
+    let out = fx.gritty(&["tunnel-create", OTHER_NAME]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let other_bridge = fx.bridge_pid();
+    assert_ne!(bridge, other_bridge);
+
+    let other_log = fx.dir.path().join(format!("connect-{OTHER_NAME}.log"));
+    let wait_other_logged_fn = |marker: &str| {
+        let deadline = Instant::now() + WAIT;
+        while !fs::read_to_string(&other_log).unwrap_or_default().contains(marker) {
+            assert!(Instant::now() < deadline, "{OTHER_NAME} never logged {marker:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    fx.set_mode("spawn-fail");
+    kill(bridge, Signal::SIGKILL).unwrap();
+    kill(other_bridge, Signal::SIGKILL).unwrap();
+    fx.wait_logged("respawn: sleeping 8s (backoff)");
+    wait_other_logged_fn("respawn: sleeping 8s (backoff)");
+
+    fx.set_mode("ok");
+    let out = fx.gritty(&["connect", "-d", &format!("{NAME}:work")]);
+    assert!(out.status.success(), "{}\n{}", stderr(&out), fx.diagnostics());
+    fx.wait_logged("client kick received during backoff");
+    wait_other_logged_fn("client kick received during backoff");
 }

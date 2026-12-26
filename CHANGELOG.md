@@ -8,6 +8,11 @@ protocol interoperate with their neighbors.
 
 ## Unreleased
 
+- **One key press brings every tunnel back.** Pressing a key in a
+  disconnected client used to wake only that client's tunnel, and a failed
+  retry went back to a wait of up to 60s. The key press now reaches every
+  tunnel, and a failed retry waits 2s. Running `gritty connect` on a tunnel
+  that is down does the same. Tunnels need a restart to pick up the 2s wait.
 - **Fixed: the tunnel killed the ssh it had just started.** After an outage
   that ran past the 30s health check, the supervisor could see that its new
   ssh had no socket yet, take the socket for deleted, and log in a second

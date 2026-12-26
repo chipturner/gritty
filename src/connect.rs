@@ -597,8 +597,8 @@ struct MonitorConfig {
     lock_path: PathBuf,
     lock_identity: Option<LockIdentity>,
     /// `connect-<name>.kick`: client-created nudge file. The respawn backoff
-    /// wait consumes it and retries immediately -- a keystroke in a
-    /// disconnected client is the user vouching that the network is back.
+    /// wait consumes it, retries immediately and restarts its climb. See
+    /// [`kick_all_tunnels`].
     kick_path: PathBuf,
     /// Write-once sidecars re-touched from every steady state; see
     /// [`sweeper_exposed_sidecars`].
@@ -646,7 +646,8 @@ enum WaitOutcome {
     /// Keychain should cost exactly one failed auth.
     Wake,
     /// The client's kick file appeared (and was consumed): the user is
-    /// present and typing. Retry now; keep the climb, same as `Wake`.
+    /// at the machine. Retry now and restart the climb: the screen is
+    /// unlocked, so the failed logins that `Wake` guards against are unlikely.
     Kicked,
     /// Network path recovered (`Unsatisfied -> Satisfied` edge). The caller
     /// resets the sleep to `MIN_RESPAWN_BACKOFF` -- evidence the network is
@@ -777,11 +778,11 @@ async fn respawn_tunnel(
             match backoff_wait(sleep, stop, net, &cfg.kick_path, &mut backoff_saw_unsatisfied).await
             {
                 WaitOutcome::Cancelled => return RespawnResult::Exit,
-                WaitOutcome::NetRecovered => sleep = MIN_RESPAWN_BACKOFF,
-                // Wake and Kicked cut the wait short but leave `sleep`
-                // untouched, so double_backoff below still advances the
-                // climb as if the full sleep had been served.
-                WaitOutcome::Elapsed | WaitOutcome::Wake | WaitOutcome::Kicked => {}
+                WaitOutcome::NetRecovered | WaitOutcome::Kicked => sleep = MIN_RESPAWN_BACKOFF,
+                // Wake cuts the wait short but leaves `sleep` untouched, so
+                // double_backoff below still advances the climb as if the
+                // full sleep had been served.
+                WaitOutcome::Elapsed | WaitOutcome::Wake => {}
             }
         }
         ms.backoff = double_backoff(sleep);
@@ -1202,7 +1203,7 @@ fn connect_lock_path(connection_name: &str) -> PathBuf {
     connect_sidecar_path(connection_name, "lock")
 }
 
-/// `connect-<name>.kick`: client-created nudge file. See [`kick_respawn`].
+/// `connect-<name>.kick`: client-created nudge file. See [`kick_all_tunnels`].
 fn connect_kick_path(connection_name: &str) -> PathBuf {
     connect_sidecar_path(connection_name, "kick")
 }
@@ -1396,24 +1397,29 @@ pub fn ctl_socket_tunnel_name(ctl_path: &Path) -> Option<&str> {
     file.strip_prefix("connect-")?.strip_suffix(".sock")
 }
 
-/// Ask the supervisor serving `ctl_path` to cut its respawn backoff short.
+/// Ask every live tunnel supervisor to cut its respawn backoff short.
 ///
-/// Best-effort and advisory: touches the `connect-<name>.kick` sidecar, which
-/// the supervisor's backoff wait polls (at `SUSPEND_POLL` cadence) and
-/// consumes -- a keystroke in a disconnected client is the user vouching that
-/// the network is back, so the supervisor shouldn't sit out up to 60s of
-/// climbed backoff. Harmless when the supervisor is healthy: a kick nobody is
-/// waiting on is discarded at the next respawn episode's entry, and cleaned
-/// up with the other sidecars on shutdown. No-op for non-tunnel ctl paths.
-pub fn kick_respawn(ctl_path: &Path) {
+/// Called when the user presses a key in a disconnected client or runs
+/// `gritty connect` on a tunnel that is down. Either one shows that someone is
+/// at the machine, which is as true for the other tunnels as for this one.
+///
+/// Best-effort: touches each `connect-<name>.kick` sidecar, which the
+/// supervisor's backoff wait polls (at `SUSPEND_POLL` cadence) and consumes.
+/// Harmless for a healthy tunnel, because a kick nobody is waiting on is
+/// discarded at the next respawn episode's entry and removed with the other
+/// sidecars on shutdown. A tunnel with no supervisor is skipped, so no kick
+/// file is left behind for it.
+pub fn kick_all_tunnels() {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(kick) = ctl_socket_tunnel_name(ctl_path).map(connect_kick_path) {
+    let live_tunnels =
+        enumerate_tunnels().into_iter().filter(|name| is_lock_held(&connect_lock_path(name)));
+    for name in live_tunnels {
         let _ = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(kick);
+            .open(connect_kick_path(&name));
     }
 }
 

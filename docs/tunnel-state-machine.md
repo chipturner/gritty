@@ -39,7 +39,7 @@ A tunnel named `NAME` owns these files in `socket_dir()`:
 | `connect-NAME.log`      | tracing subscriber                       | Supervisor's own structured logs. |
 | `connect-NAME.out`      | daemonize stderr redirection             | ssh child's stderr (forward-setup errors, etc.). |
 | `connect-NAME.remote-sock` | `run()` after post-bind probe succeeds | Cache of remote `ctl.sock` path. Survives teardown so subsequent connects can skip the Preflight `ensure_remote_ready` SSH-exec. A non-absolute-path entry (poison from a failed probe) is discarded on read. |
-| `connect-NAME.kick`     | Client reconnect loop (`kick_respawn`)   | Advisory respawn nudge: a keystroke in a disconnected client while the supervisor holds the lock touches this file; the supervisor's backoff wait polls for it every `SUSPEND_POLL` and, on consuming it, retries immediately. Stale kicks are discarded at respawn-episode entry. |
+| `connect-NAME.kick`     | Client reconnect loop, `gritty connect` (`kick_all_tunnels`) | Advisory respawn nudge: a keystroke in a disconnected client, or a `gritty connect` that finds its tunnel down, touches this file for every tunnel whose lock is held; the supervisor's backoff wait polls for it every `SUSPEND_POLL` and, on consuming it, retries immediately and restarts the climb. Stale kicks are discarded at respawn-episode entry. |
 
 Invariant: the flock held on the `.lock` *inode* is the single liveness truth.
 Everything else is advisory -- if the inode's flock is free, any other leftover
@@ -141,7 +141,7 @@ stateDiagram-v2
         Backoff --> Backoff: retry failed\n(sleep, then double backoff\nto <=60s)
         Backoff --> EnsureRemoteRetry: timer fires
         Backoff --> EnsureRemoteRetry: net path changed\n(macOS; cut sleep to 1s,\nnext backoff 2s)
-        Backoff --> EnsureRemoteRetry: client kick file\n(consume, retry now,\nclimb kept)
+        Backoff --> EnsureRemoteRetry: client kick file\n(consume, retry now,\nnext backoff 2s)
         EnsureRemoteRetry --> Backoff: ensure_remote_ready err\n(retry from top)
         EnsureRemoteRetry --> SpawnRetry: got fresh remote_sock
         SpawnRetry --> Alive: ssh respawned\n(update child_spawned_at)
@@ -400,12 +400,13 @@ The monitor runs a `tokio::select!` with six arms:
   process can't observe the `Unsatisfied` that happened while it was
   frozen. (A suspend that ended *before* the sleep started is caught at
   child exit instead -- see the `child.wait()` bullet above.)
-- The same 2s ticker polls for the client's `connect-NAME.kick` file.
-  Consuming it (an atomic `remove_file`) cuts the sleep short exactly
-  like a suspend jump: retry now, climb kept. The client touches the
-  file from its reconnect loop when the user presses a key while the
-  supervisor holds the lock -- user presence is evidence the network is
-  back that neither clock nor the path monitor can supply. A kick left
+- The same 2s ticker polls for the `connect-NAME.kick` file. Consuming it (an
+  atomic `remove_file`) cuts the sleep short and restarts the climb, so a
+  failed retry waits 2s and not the climbed 60s. A key press in a client whose
+  tunnel is down, or a `gritty connect` to such a tunnel, touches the file for
+  every live tunnel. Someone is at the machine, so the screen is unlocked and
+  the network is probably back, which neither clock nor the path monitor can
+  supply. A kick left
   over from a healthy period (nobody was waiting) is discarded at the
   entry of the next respawn episode, so it can never shorten a sleep it
   didn't intend to.

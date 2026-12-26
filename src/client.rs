@@ -2512,12 +2512,12 @@ pub async fn run(
                         // Our own attempt below can only succeed once the
                         // supervisor has re-bound the socket, and the
                         // supervisor may be sitting out up to 60s of climbed
-                        // respawn backoff. Relay the user's impatience to it:
-                        // its backoff wait polls for this kick file every 2s
-                        // and retries immediately. Best-effort and harmless
+                        // respawn backoff. Relay the user's impatience to it
+                        // and to every other tunnel: a backoff wait polls for
+                        // its kick file every 2s and retries immediately. Best-effort and harmless
                         // when the tunnel is actually healthy.
                         if tunnel_supervisor_alive {
-                            crate::connect::kick_respawn(ctl_path);
+                            crate::connect::kick_all_tunnels();
                         }
                         paint_reconnect_status(
                             &async_stdout,
