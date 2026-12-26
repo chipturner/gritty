@@ -857,6 +857,28 @@ async fn tail_does_not_detach_active_through_proxy() {
 // Group 5: File Transfer Through Daemon
 // ===========================================================================
 
+/// Read one whole single-file transfer and check every byte of it:
+/// file_count(4) + name_len(2) + name + size(8) + mode(4) + data + sentinel(2).
+async fn expect_received_file(receiver_stream: &mut UnixStream, name: &str, data: &[u8]) {
+    use tokio::io::AsyncReadExt;
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&1u32.to_be_bytes());
+    expected.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    expected.extend_from_slice(name.as_bytes());
+    expected.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    expected.extend_from_slice(&0o644u32.to_be_bytes());
+    expected.extend_from_slice(data);
+    expected.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut received = vec![0u8; expected.len()];
+    timeout(Duration::from_secs(5), receiver_stream.read_exact(&mut received))
+        .await
+        .expect("timed out reading received file")
+        .expect("read error");
+    assert_eq!(received, expected);
+}
+
 #[tokio::test]
 async fn file_transfer_single_file_through_daemon() {
     require_socat();
@@ -920,24 +942,11 @@ async fn file_transfer_single_file_through_daemon() {
         .expect("read error");
     assert_eq!(go[0], 0x01, "expected go signal");
 
-    // Sender writes file: name_len(2) + name + size(8) + data
-    let mut file_header = Vec::new();
-    file_header.extend_from_slice(&(file_name.len() as u16).to_be_bytes());
-    file_header.extend_from_slice(file_name.as_bytes());
-    file_header.extend_from_slice(&(file_data.len() as u64).to_be_bytes());
-    sender_stream.write_all(&file_header).await.unwrap();
+    // Sender streams the raw file bytes; the manifest already named and sized them
     sender_stream.write_all(file_data).await.unwrap();
 
-    // Sentinel: name_len=0
-    sender_stream.write_all(&0u16.to_be_bytes()).await.unwrap();
-
     // Receiver reads file
-    let mut recv_buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(5), receiver_stream.read(&mut recv_buf))
-        .await
-        .expect("timed out reading received file")
-        .expect("read error");
-    assert!(n > 0, "receiver should get data");
+    expect_received_file(&mut receiver_stream, file_name, file_data).await;
 
     // Verify active client got SendOffer notification
     let mut saw_offer = false;
@@ -1025,21 +1034,10 @@ async fn file_transfer_receiver_first_through_daemon() {
     assert_eq!(go[0], 0x01);
 
     // Write file data
-    let mut file_header = Vec::new();
-    file_header.extend_from_slice(&(file_name.len() as u16).to_be_bytes());
-    file_header.extend_from_slice(file_name.as_bytes());
-    file_header.extend_from_slice(&(file_data.len() as u64).to_be_bytes());
-    sender_stream.write_all(&file_header).await.unwrap();
     sender_stream.write_all(file_data).await.unwrap();
-    sender_stream.write_all(&0u16.to_be_bytes()).await.unwrap();
 
     // Receiver should get data
-    let mut recv_buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(5), receiver_stream.read(&mut recv_buf))
-        .await
-        .expect("timed out")
-        .expect("read error");
-    assert!(n > 0, "receiver should get data when connecting first");
+    expect_received_file(&mut receiver_stream, file_name, file_data).await;
 }
 
 #[tokio::test]
@@ -1111,21 +1109,10 @@ async fn file_transfer_survives_tunnel_death() {
     assert_eq!(go[0], 0x01);
 
     // File data
-    let mut file_header = Vec::new();
-    file_header.extend_from_slice(&(file_name.len() as u16).to_be_bytes());
-    file_header.extend_from_slice(file_name.as_bytes());
-    file_header.extend_from_slice(&(file_data.len() as u64).to_be_bytes());
-    sender_stream.write_all(&file_header).await.unwrap();
     sender_stream.write_all(file_data).await.unwrap();
-    sender_stream.write_all(&0u16.to_be_bytes()).await.unwrap();
 
     // Verify receiver gets data
-    let mut recv_buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(5), receiver_stream.read(&mut recv_buf))
-        .await
-        .expect("timed out")
-        .expect("read error");
-    assert!(n > 0, "transfer should work after tunnel death");
+    expect_received_file(&mut receiver_stream, file_name, file_data).await;
 }
 
 // ===========================================================================
