@@ -51,6 +51,9 @@ if [ -n "$fwd" ]; then
             sleep 0.5; kill $!
             echo "fakehost: Permission denied (publickey)." >&2
             exit 1 ;;
+        login-fail)
+            echo "fakehost: Permission denied (publickey)." >&2
+            exit 255 ;;
         never-bind)
             exec sleep 600 ;;
         slow-bind|*)
@@ -611,4 +614,30 @@ fn connect_kicks_every_tunnel_waiting_in_backoff() {
     assert!(out.status.success(), "{}\n{}", stderr(&out), fx.diagnostics());
     fx.wait_logged("client kick received during backoff");
     wait_other_logged_fn("client kick received during backoff");
+}
+
+#[test]
+fn after_a_kick_only_network_failures_retry_fast() {
+    require_socat();
+    let mut fx = Fixture::new();
+    fx.create_foreground();
+    fx.set_mode("spawn-fail");
+    fx.kill_bridge();
+    fx.wait_logged("respawn: sleeping 4s (backoff)");
+
+    // ssh cannot reach the host, so nothing is lost by retrying at once.
+    let logged_before_kick = fx.all_logs().len();
+    fs::write(fx.sidecar("kick"), "").unwrap();
+    let logs_since_kick_fn = || fx.all_logs()[logged_before_kick..].to_string();
+    let deadline = Instant::now() + WAIT;
+    while logs_since_kick_fn().matches("respawn: sleeping 2s (network not ready)").count() < 3 {
+        assert!(Instant::now() < deadline, "{}", fx.diagnostics());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The host is reachable but refuses the login: back to the climb.
+    fx.set_mode("login-fail");
+    let logged_before_login = fx.all_logs().len();
+    fx.wait_logged_after(logged_before_login, "respawn: sleeping 2s (backoff)", WAIT);
+    fx.wait_logged_after(logged_before_login, "respawn: sleeping 4s (backoff)", WAIT);
 }

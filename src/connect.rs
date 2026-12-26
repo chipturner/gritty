@@ -207,6 +207,44 @@ impl std::fmt::Display for RemoteGrittyMissing {
 
 impl std::error::Error for RemoteGrittyMissing {}
 
+/// Why an ssh invocation failed, as far as its stderr tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshFailure {
+    /// ssh never reached the host, so no login was attempted and a quick
+    /// retry cannot count as a failed login.
+    Unreachable,
+    /// Anything else, including a refused login.
+    Other,
+}
+
+/// Classifies ssh's stderr. Example inputs that are `Unreachable`:
+/// `ssh: connect to host devbox port 22: Network is unreachable`
+/// `ssh: Could not resolve hostname devbox: Name or service not known`
+fn classify_ssh_stderr(stderr: &str) -> SshFailure {
+    // Every line is checked, because with a ProxyJump the jump's own ssh
+    // prints the reason and the outer ssh then adds "Connection closed by ...".
+    let is_unreachable = stderr.lines().any(|line| {
+        line.starts_with("ssh: connect to host ")
+            || line.starts_with("ssh: Could not resolve hostname ")
+    });
+    if is_unreachable { SshFailure::Unreachable } else { SshFailure::Other }
+}
+
+/// A failed [`remote_exec`], typed so that the respawn loop can tell why.
+#[derive(Debug)]
+struct RemoteExecError {
+    failure: SshFailure,
+    message: String,
+}
+
+impl std::fmt::Display for RemoteExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RemoteExecError {}
+
 /// Run a command on the remote host via SSH, returning stdout.
 ///
 /// Stderr is always piped so we can include SSH errors in our error messages.
@@ -254,7 +292,9 @@ async fn remote_exec(
             // ExitStatus renders as `exit status: N` / `signal: N (SIGX)`.
             bail!("ssh command failed ({})\n  to diagnose: {diag}", output.status);
         }
-        bail!("ssh command failed: {stderr}\n  to diagnose: {diag}");
+        let failure = classify_ssh_stderr(stderr);
+        let message = format!("ssh command failed: {stderr}\n  to diagnose: {diag}");
+        return Err(RemoteExecError { failure, message }.into());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -338,7 +378,7 @@ fn tunnel_command(
     cmd
 }
 
-/// Spawn the SSH tunnel, returning the child process.
+/// Spawn the SSH tunnel, returning the child process and its stderr drain.
 ///
 /// Stderr is drained here (not in the monitor) so that forward-setup errors
 /// like `mux_client_forward: forwarding request failed` surface in `.out`
@@ -352,7 +392,7 @@ async fn spawn_tunnel(
     foreground: bool,
     isolate_control_path: bool,
     connect_timeout: u64,
-) -> anyhow::Result<Child> {
+) -> anyhow::Result<(Child, StderrDrain)> {
     // Last line of defense: a non-absolute remote path spliced into the -L
     // spec makes ssh exit instantly with "Bad local forwarding specification",
     // which the monitor classifies as transient and respawns forever. Refuse
@@ -378,8 +418,8 @@ async fn spawn_tunnel(
     info!("spawning ssh tunnel: {}", format_command(&cmd));
     let mut child = cmd.spawn().context("failed to spawn ssh tunnel")?;
     info!("ssh tunnel pid: {:?}", child.id());
-    drain_stderr(&mut child);
-    Ok(child)
+    let stderr_drain = drain_stderr(&mut child);
+    Ok((child, stderr_drain))
 }
 
 /// How long to wait for the tunnel socket to appear, given the ssh
@@ -420,14 +460,30 @@ async fn wait_for_socket(path: &Path, timeout: Duration) -> anyhow::Result<()> {
 
 /// Drain a child's piped stderr in the background so it can never fill the
 /// kernel pipe buffer and wedge SSH. Output goes to our own stderr, which in
-/// daemonized mode is the tunnel's `.out` file.
-fn drain_stderr(child: &mut Child) {
-    if let Some(mut stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::stderr()).await;
-        });
-    }
+/// daemonized mode is the tunnel's `.out` file. The task ends when ssh closes
+/// its stderr and returns why ssh failed.
+fn drain_stderr(child: &mut Child) -> StderrDrain {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let stderr = child.stderr.take();
+    tokio::spawn(async move {
+        let Some(mut stderr) = stderr else { return SshFailure::Other };
+        // ssh reports a failed connect before anything else, so the start of
+        // its output is enough to classify it.
+        let mut output_start = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(len) = stderr.read(&mut chunk).await
+            && len > 0
+        {
+            if output_start.len() < chunk.len() {
+                output_start.extend_from_slice(&chunk[..len]);
+            }
+            let _ = tokio::io::stderr().write_all(&chunk[..len]).await;
+        }
+        classify_ssh_stderr(&String::from_utf8_lossy(&output_start))
+    })
 }
+
+type StderrDrain = tokio::task::JoinHandle<SshFailure>;
 
 // ---------------------------------------------------------------------------
 // Tunnel monitor timing constants and pure helpers
@@ -479,6 +535,15 @@ const SUSPEND_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
 /// How often to sample for a suspend jump during backoff. Instant-based, so
 /// after a suspend this fires ~2s (monotonic) after wake.
 const SUSPEND_POLL: Duration = Duration::from_secs(2);
+/// How long after a sign that the network may be back (a wake, a recovered
+/// path, a kick) an unreachable host is retried quickly. Wifi and DNS often
+/// need a few seconds more than the first attempt gives them.
+const NETWORK_RETRY_WINDOW: Duration = Duration::from_secs(30);
+/// Wait between those quick retries.
+const NETWORK_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// How long to wait for a dead ssh's stderr to reach EOF. A ProxyCommand that
+/// outlives ssh can hold the pipe open.
+const STDERR_EOF_TIMEOUT: Duration = Duration::from_millis(500);
 /// If the tunnel last passed an app-layer probe within this window, skip
 /// `ensure_remote_ready` on respawn -- the remote daemon was just seen
 /// alive, so the ~2s SSH-exec round-trip to re-verify it is pure latency
@@ -566,12 +631,24 @@ struct ChildState {
     /// Until then a missing file means "still logging in", and afterwards it
     /// means someone deleted it.
     has_bound_socket: bool,
+    /// `None` for the child that `run` hands over, which already connected.
+    stderr_drain: Option<StderrDrain>,
 }
 
 impl ChildState {
-    fn new(child: Child, has_bound_socket: bool) -> Self {
+    /// The first child, whose socket `run` has already connected to.
+    fn already_bound(child: Child) -> Self {
+        Self::new(child, true, None)
+    }
+
+    fn respawned(child: Child, stderr_drain: StderrDrain) -> Self {
+        Self::new(child, false, Some(stderr_drain))
+    }
+
+    fn new(child: Child, has_bound_socket: bool, stderr_drain: Option<StderrDrain>) -> Self {
         Self {
             child,
+            stderr_drain,
             spawned_at: Instant::now(),
             spawned_at_wall: std::time::SystemTime::now(),
             probe_failures: 0,
@@ -581,6 +658,16 @@ impl ChildState {
 
     fn uptime(&self) -> Duration {
         self.spawned_at.elapsed()
+    }
+
+    /// Why ssh failed. Call once it has exited.
+    async fn failure(&mut self) -> SshFailure {
+        let Some(stderr_drain) = self.stderr_drain.take() else { return SshFailure::Other };
+        let drained = tokio::time::timeout(STDERR_EOF_TIMEOUT, stderr_drain).await;
+        match drained {
+            Ok(Ok(failure)) => failure,
+            Ok(Err(_)) | Err(_) => SshFailure::Other,
+        }
     }
 }
 
@@ -623,15 +710,64 @@ struct MonitorState {
     /// Set when the supervisor itself killed the child (probe failure), so the
     /// next respawn skips the backoff sleep.
     we_killed: bool,
-    /// Whether the OS has reported `Unsatisfied` since the last successful
-    /// probe. A burst that stays `Satisfied` throughout is interface noise.
-    saw_unsatisfied: bool,
+    /// End of the current [`NETWORK_RETRY_WINDOW`], if one was opened.
+    network_retry_until: Option<Instant>,
+}
+
+impl MonitorState {
+    fn open_network_retry_window(&mut self) {
+        self.network_retry_until = Some(Instant::now() + NETWORK_RETRY_WINDOW);
+    }
+
+    /// The wait after a failed attempt: a quick retry while the network may
+    /// still be coming back, else `climbing_sleep`.
+    fn wait_after(&self, failure: SshFailure, climbing_sleep: Duration) -> RespawnWait {
+        let in_retry_window =
+            self.network_retry_until.is_some_and(|window_end| Instant::now() < window_end);
+        match failure {
+            SshFailure::Unreachable if in_retry_window => RespawnWait::NetworkRetry,
+            SshFailure::Unreachable | SshFailure::Other => RespawnWait::Climbing(climbing_sleep),
+        }
+    }
+
+    /// Account for a wait that ended in `outcome`, before the next attempt.
+    fn finish_wait(&mut self, wait: RespawnWait, outcome: WaitOutcome) {
+        match outcome {
+            WaitOutcome::Wake | WaitOutcome::NetRecovered | WaitOutcome::Kicked => {
+                self.open_network_retry_window();
+            }
+            WaitOutcome::Elapsed | WaitOutcome::Cancelled => {}
+        }
+        if outcome == WaitOutcome::Kicked {
+            self.backoff = double_backoff(MIN_RESPAWN_BACKOFF);
+        } else if let RespawnWait::Climbing(sleep) = wait {
+            self.backoff = double_backoff(sleep);
+        }
+    }
+}
+
+/// The wait before one respawn attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RespawnWait {
+    /// A step of the exponential backoff.
+    Climbing(Duration),
+    /// A quick retry of an unreachable host. It leaves the climb alone, so a
+    /// refused login afterwards still waits as long as it would have.
+    NetworkRetry,
+}
+
+/// How the child that [`respawn_tunnel`] replaces came to die.
+struct ChildExit {
+    uptime: Duration,
+    /// The machine slept during the child's lifetime.
+    woke_from_suspend: bool,
+    failure: SshFailure,
 }
 
 /// Outcome of [`respawn_tunnel`].
 enum RespawnResult {
     /// A replacement ssh child was spawned; install it and keep supervising.
-    NewChild(Child),
+    NewChild(Child, StderrDrain),
     /// The supervisor must exit (cancelled, or lock ownership lost).
     Exit,
 }
@@ -649,9 +785,8 @@ enum WaitOutcome {
     /// at the machine. Retry now and restart the climb: the screen is
     /// unlocked, so the failed logins that `Wake` guards against are unlikely.
     Kicked,
-    /// Network path recovered (`Unsatisfied -> Satisfied` edge). The caller
-    /// resets the sleep to `MIN_RESPAWN_BACKOFF` -- evidence the network is
-    /// back justifies restarting the climb.
+    /// Network path recovered (`Unsatisfied -> Satisfied` edge). Retry now,
+    /// but keep the climb like `Wake`: a dark wake can produce this edge too.
     NetRecovered,
     /// Supervisor shutdown requested.
     Cancelled,
@@ -661,14 +796,13 @@ enum WaitOutcome {
 /// shutdown, a suspend/wake jump, a client kick, or a network-recovery edge.
 /// Pure network noise (a burst that stays `Satisfied`) does not interrupt.
 ///
-/// `saw_unsatisfied` persists across waits within one respawn episode so an
-/// `Unsatisfied` observed during an earlier wait still arms the recovery edge.
+/// An outage that began before this wait still counts, so its end is a
+/// recovery even if the report of its start was consumed elsewhere.
 async fn backoff_wait(
     sleep: Duration,
     stop: &tokio_util::sync::CancellationToken,
     net: &crate::net_watch::NetWatcher,
     kick_path: &Path,
-    saw_unsatisfied: &mut bool,
 ) -> WaitOutcome {
     // Fixed deadline so net.changed() noise doesn't restart the sleep.
     let deadline = tokio::time::Instant::now() + sleep;
@@ -701,11 +835,10 @@ async fn backoff_wait(
             _ = net.changed() => {
                 let status = net.status();
                 if status == crate::net_watch::PathStatus::Unsatisfied {
-                    *saw_unsatisfied = true;
                     debug!(?status, "network path changed during backoff (no route); continuing to wait");
-                } else if *saw_unsatisfied {
+                } else if net.saw_outage() {
                     info!(?status, "network path recovered during backoff; retrying now");
-                    *saw_unsatisfied = false;
+                    net.forget_past_outage();
                     return WaitOutcome::NetRecovered;
                 } else {
                     debug!(?status, "network path changed during backoff (noise); ignoring");
@@ -721,7 +854,7 @@ async fn backoff_wait(
 ///
 /// The backoff wait is interruptible: a suspend/wake jump, a client kick, or a
 /// network-recovery edge cuts it short, while pure network noise does not.
-/// `woke_from_suspend` means the caller detected a suspend spanning the dead
+/// `died.woke_from_suspend` means the caller detected a suspend spanning the dead
 /// child's lifetime -- the exit is a wake artifact, so the first wait is
 /// skipped entirely (one immediate attempt) while the climb is preserved; the
 /// in-wait suspend detector can't see a suspend that ended before the wait
@@ -733,23 +866,24 @@ async fn respawn_tunnel(
     stop: &tokio_util::sync::CancellationToken,
     net: &crate::net_watch::NetWatcher,
     ms: &mut MonitorState,
-    died_uptime: Duration,
-    woke_from_suspend: bool,
+    died: ChildExit,
 ) -> RespawnResult {
     // A kick predating this respawn episode is stale -- only kicks arriving
     // while we actually wait below may cut sleeps short.
     let _ = std::fs::remove_file(&cfg.kick_path);
+    if died.woke_from_suspend {
+        ms.open_network_retry_window();
+    }
     // Apply the healthy-reset ONCE, based on how long the child that just died
     // actually ran -- re-deriving it every retry let a long-dead child's
     // ever-growing uptime pin backoff at MIN and hammer the remote at ~1s.
-    let mut sleep = if ms.we_killed {
+    let mut wait = if ms.we_killed {
         ms.we_killed = false;
-        Duration::ZERO
+        RespawnWait::Climbing(Duration::ZERO)
     } else {
-        respawn_sleep(ms.backoff, died_uptime)
+        ms.wait_after(died.failure, respawn_sleep(ms.backoff, died.uptime))
     };
-    let mut skip_wait = woke_from_suspend && !sleep.is_zero();
-    let mut backoff_saw_unsatisfied = false;
+    let mut skip_wait = died.woke_from_suspend;
 
     loop {
         // Re-check lock ownership every iteration: the probe_ticker arm that
@@ -767,25 +901,25 @@ async fn respawn_tunnel(
             return RespawnResult::Exit;
         }
         refresh_mtimes(&cfg.keep_fresh);
-        if skip_wait {
+        let (sleep, reason) = match wait {
+            RespawnWait::Climbing(sleep) => (sleep, "backoff"),
+            RespawnWait::NetworkRetry => (NETWORK_RETRY_INTERVAL, "network not ready"),
+        };
+        let outcome = if skip_wait {
             skip_wait = false;
             info!(
                 skipped_s = sleep.as_secs(),
                 "respawn: skipping backoff (woke from suspend while ssh was up)"
             );
+            WaitOutcome::Wake
         } else {
-            info!("respawn: sleeping {}s (backoff)", sleep.as_secs());
-            match backoff_wait(sleep, stop, net, &cfg.kick_path, &mut backoff_saw_unsatisfied).await
-            {
-                WaitOutcome::Cancelled => return RespawnResult::Exit,
-                WaitOutcome::NetRecovered | WaitOutcome::Kicked => sleep = MIN_RESPAWN_BACKOFF,
-                // Wake cuts the wait short but leaves `sleep` untouched, so
-                // double_backoff below still advances the climb as if the
-                // full sleep had been served.
-                WaitOutcome::Elapsed | WaitOutcome::Wake => {}
-            }
+            info!("respawn: sleeping {}s ({reason})", sleep.as_secs());
+            backoff_wait(sleep, stop, net, &cfg.kick_path).await
+        };
+        if outcome == WaitOutcome::Cancelled {
+            return RespawnResult::Exit;
         }
-        ms.backoff = double_backoff(sleep);
+        ms.finish_wait(wait, outcome);
 
         // Re-run ensure_remote_ready so a remote that rebooted/upgraded gets
         // its server started before we point SSH at its ctl socket. Skipped
@@ -813,7 +947,10 @@ async fn respawn_tunnel(
                 }
                 Err(e) => {
                     warn!(error = %e, "ensure_remote_ready failed on respawn");
-                    sleep = ms.backoff;
+                    let failure = e
+                        .downcast_ref::<RemoteExecError>()
+                        .map_or(SshFailure::Other, |exec_error| exec_error.failure);
+                    wait = ms.wait_after(failure, ms.backoff);
                     continue;
                 }
             }
@@ -830,10 +967,10 @@ async fn respawn_tunnel(
         )
         .await
         {
-            Ok(c) => return RespawnResult::NewChild(c),
+            Ok((child, stderr_drain)) => return RespawnResult::NewChild(child, stderr_drain),
             Err(e) => {
                 warn!(error = %e, "failed to respawn ssh tunnel");
-                sleep = ms.backoff;
+                wait = RespawnWait::Climbing(ms.backoff);
                 continue;
             }
         }
@@ -894,14 +1031,13 @@ async fn tunnel_monitor(
         backoff: MIN_RESPAWN_BACKOFF,
         net_probe_at: None,
         we_killed: false,
-        saw_unsatisfied: false,
+        network_retry_until: None,
     };
     let net = crate::net_watch::NetWatcher::spawn();
     let mut probe_ticker = tokio::time::interval(PROBE_INTERVAL);
     probe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     probe_ticker.tick().await; // consume the immediate first tick
-    // `run` hands over the first child only after its socket is connectable.
-    let mut state = ChildState::new(child, true);
+    let mut state = ChildState::already_bound(child);
 
     loop {
         tokio::select! {
@@ -915,10 +1051,7 @@ async fn tunnel_monitor(
                 // and probing mid-burst races the outage itself. Arm a
                 // debounced probe; each further event pushes it out.
                 let status = net.status();
-                if status == crate::net_watch::PathStatus::Unsatisfied {
-                    ms.saw_unsatisfied = true;
-                }
-                info!(?status, saw_unsatisfied = ms.saw_unsatisfied, "network path changed; arming debounced probe");
+                info!(?status, saw_outage = net.saw_outage(), "network path changed; arming debounced probe");
                 ms.net_probe_at = Some(Instant::now() + NET_PROBE_DEBOUNCE);
                 continue;
             }
@@ -935,7 +1068,7 @@ async fn tunnel_monitor(
                 // this child has bound its socket: a failure before that
                 // means "not ready yet", not "broken".
                 ms.net_probe_at = None;
-                if !ms.saw_unsatisfied {
+                if !net.saw_outage() {
                     info!("debounced network probe: path never went unsatisfied; skipping");
                     continue;
                 }
@@ -951,7 +1084,7 @@ async fn tunnel_monitor(
                     Ok(_) => {
                         state.probe_failures = 0;
                         ms.last_healthy = Some(std::time::SystemTime::now());
-                        ms.saw_unsatisfied = false;
+                        net.forget_past_outage();
                     }
                     Err(why) if state.has_bound_socket => {
                         info!("tunnel probe failed after path change ({why}); killing ssh to respawn");
@@ -1011,7 +1144,7 @@ async fn tunnel_monitor(
                             }
                             state.probe_failures = 0;
                             ms.last_healthy = Some(std::time::SystemTime::now());
-                            ms.saw_unsatisfied = false;
+                            net.forget_past_outage();
                         }
                         Err(why) => {
                             state.probe_failures += 1;
@@ -1049,11 +1182,6 @@ async fn tunnel_monitor(
                     return;
                 }
 
-                // Drop the Unsatisfied latch -- it was aimed at the dead
-                // child. probe_failures is reset by ChildState::new() when the
-                // replacement is installed below.
-                ms.saw_unsatisfied = false;
-
                 let code = status.code();
                 info!("ssh tunnel exited: {:?}", code);
 
@@ -1063,6 +1191,9 @@ async fn tunnel_monitor(
                 }
 
                 let died_uptime = state.uptime();
+                // Our own kill says nothing about the network.
+                let failure =
+                    if ms.we_killed { SshFailure::Other } else { state.failure().await };
                 // A wall/monotonic gap across the child's lifetime means the
                 // machine slept while ssh was nominally up: this exit is a
                 // wake artifact (ServerAlive firing on a connection that died
@@ -1071,12 +1202,15 @@ async fn tunnel_monitor(
                 // immediately instead of sitting out a climbed 60s sleep.
                 let died_wall =
                     state.spawned_at_wall.elapsed().unwrap_or(died_uptime);
-                let woke = suspend_jump(died_uptime, died_wall);
-                match respawn_tunnel(&cfg, &stop, &net, &mut ms, died_uptime, woke).await {
-                    RespawnResult::NewChild(new_child) => {
+                let woke_from_suspend = suspend_jump(died_uptime, died_wall);
+                let died = ChildExit { uptime: died_uptime, woke_from_suspend, failure };
+                match respawn_tunnel(&cfg, &stop, &net, &mut ms, died).await {
+                    RespawnResult::NewChild(new_child, stderr_drain) => {
                         info!("ssh tunnel respawned");
-                        state = ChildState::new(new_child, false);
+                        state = ChildState::respawned(new_child, stderr_drain);
                         ms.net_probe_at = None;
+                        // An outage that is over says nothing about this ssh.
+                        net.forget_past_outage();
                         // The ticker is not polled during a respawn, so a
                         // tick that came due meanwhile would fire at once.
                         probe_ticker.reset();
@@ -2326,7 +2460,7 @@ pub async fn run(opts: ConnectOpts, ready_fd: Option<OwnedFd>) -> anyhow::Result
     }
 
     // 5. Spawn SSH tunnel
-    let child = spawn_tunnel(
+    let (child, _stderr_drain) = spawn_tunnel(
         &dest,
         &local_sock,
         &remote_sock,
@@ -3766,8 +3900,7 @@ mod tests {
         let kick = dir.path().join("connect-t.kick");
         let stop = tokio_util::sync::CancellationToken::new();
         let net = crate::net_watch::NetWatcher::spawn();
-        let mut saw = false;
-        let outcome = backoff_wait(Duration::from_millis(100), &stop, &net, &kick, &mut saw).await;
+        let outcome = backoff_wait(Duration::from_millis(100), &stop, &net, &kick).await;
         assert_eq!(outcome, WaitOutcome::Elapsed);
     }
 
@@ -3778,11 +3911,10 @@ mod tests {
         std::fs::write(&kick, b"").unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
         let net = crate::net_watch::NetWatcher::spawn();
-        let mut saw = false;
         // Kick is noticed on the SUSPEND_POLL tick (2s), well inside a 30s sleep.
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
-            backoff_wait(Duration::from_secs(30), &stop, &net, &kick, &mut saw),
+            backoff_wait(Duration::from_secs(30), &stop, &net, &kick),
         )
         .await
         .expect("kick should cut the wait short");
@@ -3801,14 +3933,97 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             stop_clone.cancel();
         });
-        let mut saw = false;
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
-            backoff_wait(Duration::from_secs(30), &stop, &net, &kick, &mut saw),
+            backoff_wait(Duration::from_secs(30), &stop, &net, &kick),
         )
         .await
         .expect("cancellation should end the wait");
         assert_eq!(outcome, WaitOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn backoff_wait_recognizes_the_end_of_an_outage_that_began_earlier() {
+        let dir = tempfile::tempdir().unwrap();
+        let kick = dir.path().join("connect-t.kick");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let net = crate::net_watch::NetWatcher::spawn();
+        // The monitor loop consumes the report that the path went down.
+        net.report(2);
+        net.changed().await;
+        // The path comes back.
+        net.report(1);
+        let outcome = backoff_wait(Duration::from_secs(5), &stop, &net, &kick).await;
+        assert_eq!(outcome, WaitOutcome::NetRecovered);
+    }
+
+    #[tokio::test]
+    async fn backoff_wait_ignores_path_changes_without_an_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let kick = dir.path().join("connect-t.kick");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let net = crate::net_watch::NetWatcher::spawn();
+        net.report(1);
+        let outcome = backoff_wait(Duration::from_millis(100), &stop, &net, &kick).await;
+        assert_eq!(outcome, WaitOutcome::Elapsed);
+    }
+
+    // --- quick retries of an unreachable host -----------------------------
+
+    #[test]
+    fn classify_ssh_stderr_separates_unreachable_from_the_rest() {
+        for unreachable in [
+            "ssh: connect to host devbox port 22: Network is unreachable",
+            "ssh: connect to host devbox port 22: Operation timed out\r\n",
+            "ssh: Could not resolve hostname devbox: nodename nor servname provided, or not known",
+            "ssh: connect to host jump port 22: No route to host\r\n\
+             Connection closed by UNKNOWN port 65535",
+        ] {
+            assert_eq!(classify_ssh_stderr(unreachable), SshFailure::Unreachable, "{unreachable}");
+        }
+        for other in [
+            "",
+            "u@devbox: Permission denied (publickey).",
+            "sign_and_send_pubkey: signing failed for ED25519: agent refused operation",
+            "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures",
+            "Connection closed by 10.0.0.1 port 22",
+        ] {
+            assert_eq!(classify_ssh_stderr(other), SshFailure::Other, "{other}");
+        }
+    }
+
+    fn monitor_state_at_max_backoff() -> MonitorState {
+        MonitorState {
+            remote_sock: String::new(),
+            backoff: MAX_RESPAWN_BACKOFF,
+            last_healthy: None,
+            net_probe_at: None,
+            we_killed: false,
+            network_retry_until: None,
+        }
+    }
+
+    #[test]
+    fn a_wake_or_a_recovered_path_retries_fast_but_keeps_the_climb() {
+        let climbing = RespawnWait::Climbing(MAX_RESPAWN_BACKOFF);
+        for outcome in [WaitOutcome::Wake, WaitOutcome::NetRecovered] {
+            let mut ms = monitor_state_at_max_backoff();
+            ms.finish_wait(climbing, outcome);
+            let quick = ms.wait_after(SshFailure::Unreachable, ms.backoff);
+            assert_eq!(quick, RespawnWait::NetworkRetry);
+            ms.finish_wait(quick, WaitOutcome::Elapsed);
+            // The network is up, but the agent of a locked screen won't sign.
+            assert_eq!(ms.wait_after(SshFailure::Other, ms.backoff), climbing);
+        }
+    }
+
+    #[test]
+    fn an_unreachable_host_climbs_outside_the_retry_window() {
+        let mut ms = monitor_state_at_max_backoff();
+        let climbing = RespawnWait::Climbing(MAX_RESPAWN_BACKOFF);
+        assert_eq!(ms.wait_after(SshFailure::Unreachable, ms.backoff), climbing);
+        ms.network_retry_until = Some(Instant::now());
+        assert_eq!(ms.wait_after(SshFailure::Unreachable, ms.backoff), climbing);
     }
 
     // --- ensure_remote_ready output parsing -------------------------------

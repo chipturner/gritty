@@ -140,8 +140,9 @@ stateDiagram-v2
         NonTransient --> [*]: warn, monitor returns
         Backoff --> Backoff: retry failed\n(sleep, then double backoff\nto <=60s)
         Backoff --> EnsureRemoteRetry: timer fires
-        Backoff --> EnsureRemoteRetry: net path changed\n(macOS; cut sleep to 1s,\nnext backoff 2s)
+        Backoff --> EnsureRemoteRetry: net path recovered\n(macOS; retry now,\nclimb kept)
         Backoff --> EnsureRemoteRetry: client kick file\n(consume, retry now,\nnext backoff 2s)
+        Backoff --> EnsureRemoteRetry: 2s, climb kept\n(host unreachable, within 30s of a\nwake, recovered path or kick)
         EnsureRemoteRetry --> Backoff: ensure_remote_ready err\n(retry from top)
         EnsureRemoteRetry --> SpawnRetry: got fresh remote_sock
         SpawnRetry --> Alive: ssh respawned\n(update child_spawned_at)
@@ -390,16 +391,24 @@ The monitor runs a `tokio::select!` with six arms:
   `net.changed()`, and a 2s suspend-detect ticker. A path-change only
   short-circuits on the `Unsatisfied -> Satisfied` edge; pure-`Satisfied`
   noise (which `nw_path_monitor` emits during dark wakes too) is ignored
-  so it can't defeat the climb. The suspend ticker compares wall-clock vs
-  monotonic elapsed since the sleep started; a gap >
-  `SUSPEND_JUMP_THRESHOLD` (5s) means the process was frozen -- cut this
-  sleep short for one immediate attempt, but keep `backoff` at its
-  climbed value so a dark wake with a locked Keychain costs exactly one
-  failed auth before resuming the climb. This closes the "up to 60s
-  after lid-open" gap that the edge detector alone can't, since the
-  process can't observe the `Unsatisfied` that happened while it was
-  frozen. (A suspend that ended *before* the sleep started is caught at
-  child exit instead -- see the `child.wait()` bullet above.)
+  so it can't defeat the climb. `NetWatcher::saw_outage` remembers the
+  `Unsatisfied` half of the edge, because its report is usually consumed by
+  the outer select, before the wait starts. The suspend ticker compares
+  wall-clock vs monotonic elapsed since the sleep started; a gap >
+  `SUSPEND_JUMP_THRESHOLD` (5s) means the process was frozen. Either signal
+  cuts the sleep short for one immediate attempt but keeps `backoff` at its
+  climbed value, so a dark wake with a locked Keychain costs one failed auth
+  before the climb resumes. (A suspend that ended *before* the sleep started
+  is caught at child exit instead -- see the `child.wait()` bullet above.)
+- A wake, a recovered path or a kick also opens `NETWORK_RETRY_WINDOW` (30s).
+  Inside it, an attempt that never reached the host is retried after
+  `NETWORK_RETRY_INTERVAL` (2s) and does not advance the climb, because wifi
+  and DNS often come back a few seconds after the first attempt.
+  `classify_ssh_stderr` recognizes such a failure by ssh's own
+  `ssh: connect to host` and `ssh: Could not resolve hostname` lines. No login
+  was attempted, so quick retries cannot add up to `Too many authentication
+  failures`. A refused login, or an error it does not recognize, waits out the
+  climb.
 - The same 2s ticker polls for the `connect-NAME.kick` file. Consuming it (an
   atomic `remove_file`) cuts the sleep short and restarts the climb, so a
   failed retry waits 2s and not the climbed 60s. A key press in a client whose
@@ -509,6 +518,8 @@ These must hold; violating them has in the past caused specific, nasty bugs:
 | `SOCKET_BIND_POLL`                    | 200ms          | `tunnel_monitor`, `wait_for_socket` | How often to check whether ssh has bound its `-L` socket. No probe can kill an ssh before that. |
 | `SUSPEND_JUMP_THRESHOLD`              | 5s             | `tunnel_monitor`     | Wall-vs-monotonic gap that indicates the process was frozen (suspend). Checked both during a backoff sleep (cuts the sleep short) and across the dead child's lifetime at exit (skips the first sleep entirely). |
 | `SUSPEND_POLL`                        | 2s             | `tunnel_monitor`     | Cadence of the suspend-detect ticker racing the backoff sleep; also the poll rate for the client's `.kick` file. |
+| `NETWORK_RETRY_WINDOW` / `_INTERVAL`  | 30s / 2s       | `respawn_tunnel`     | Quick retries of an unreachable host after a wake, a recovered path or a kick. |
+| `STDERR_EOF_TIMEOUT`                  | 500ms          | `tunnel_monitor`     | How long to wait for a dead ssh's stderr before classifying its failure; a ProxyCommand can hold the pipe open. |
 | `SKIP_ENSURE_REMOTE_THRESHOLD`        | 60s            | `tunnel_monitor`     | Respawn skips the ~2s `ensure_remote_ready` re-prime when healthy within this window (wall-clock, so suspend counts). |
 | `socket_wait_deadline(ct)`            | `max(5, ct)+10`s (60s if ct==0) | `wait_for_socket`, `tunnel_monitor` | Bounds how long an ssh may take to bind its socket, at startup and after a respawn; leaves headroom for ProxyCommand startup and forward setup. |
 | `remote_exec` outer timeout           | 60s            | `remote_exec`        | Wall-clock ceiling on the whole ssh invocation; ServerAlive covers TCP hangs but not stuck shell profiles. |

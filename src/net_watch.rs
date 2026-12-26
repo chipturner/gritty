@@ -11,7 +11,7 @@
 //! on the existing wall-clock heartbeat / probe machinery.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::Notify;
 
 /// Current usability of the default network path as reported by the OS.
@@ -50,19 +50,42 @@ impl PathStatus {
 /// a `select!` to be woken on the next path-change edge. On non-macOS this is
 /// an inert stub.
 pub struct NetWatcher {
-    notify: Arc<Notify>,
-    status: Arc<AtomicU8>,
+    path: Arc<PathState>,
     _imp: imp::Monitor,
+}
+
+/// What the OS has reported so far, shared with the platform monitor.
+struct PathState {
+    notify: Notify,
+    status: AtomicU8,
+    /// See [`NetWatcher::saw_outage`].
+    saw_outage: AtomicBool,
+}
+
+impl PathState {
+    /// Record a status report. Changes are latched here and not where they
+    /// are read, because reports coalesce: a reader that was busy while the
+    /// path went down and came back only ever sees the final status.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn record(&self, raw: u8) {
+        self.status.store(raw, Ordering::SeqCst);
+        if PathStatus::from_raw(raw) == PathStatus::Unsatisfied {
+            self.saw_outage.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl NetWatcher {
     /// Start the platform monitor. Never fails: on error (or on platforms
     /// without an implementation) the returned watcher is inert.
     pub fn spawn() -> Self {
-        let notify = Arc::new(Notify::new());
-        let status = Arc::new(AtomicU8::new(0));
-        let _imp = imp::Monitor::start(notify.clone(), status.clone());
-        Self { notify, status, _imp }
+        let path = Arc::new(PathState {
+            notify: Notify::new(),
+            status: AtomicU8::new(0),
+            saw_outage: AtomicBool::new(false),
+        });
+        let _imp = imp::Monitor::start(path.clone());
+        Self { path, _imp }
     }
 
     /// Resolve on the next network path change.
@@ -70,23 +93,48 @@ impl NetWatcher {
     /// Uses `Notify::notify_one`, so at most one change is latched while no
     /// one is waiting; bursts coalesce into a single wakeup.
     pub async fn changed(&self) {
-        self.notify.notified().await;
+        self.path.notify.notified().await;
     }
 
     /// Latest path status reported by the OS. `Unknown` until the monitor's
     /// first callback fires (and permanently on non-macOS).
     pub fn status(&self) -> PathStatus {
-        PathStatus::from_raw(self.status.load(Ordering::Relaxed))
+        PathStatus::from_raw(self.path.status.load(Ordering::SeqCst))
+    }
+
+    /// Whether the path has been `Unsatisfied` since the last
+    /// [`Self::forget_past_outage`]. A change report without an outage is
+    /// interface noise.
+    pub fn saw_outage(&self) -> bool {
+        self.path.saw_outage.load(Ordering::SeqCst)
+    }
+
+    /// Forget an outage that is over. One that is still going on stays
+    /// recorded, so its end is recognized as a recovery.
+    pub fn forget_past_outage(&self) {
+        // Clear before reading the status, so that an outage reported in
+        // between is not lost.
+        self.path.saw_outage.store(false, Ordering::SeqCst);
+        if self.status() == PathStatus::Unsatisfied {
+            self.path.saw_outage.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Report a path change as the OS monitor would.
+    #[cfg(test)]
+    pub(crate) fn report(&self, raw: u8) {
+        self.path.record(raw);
+        self.path.notify.notify_one();
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::PathState;
     use block2::{Block, RcBlock};
     use std::ffi::{c_int, c_void};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-    use tokio::sync::Notify;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     // Network.framework (nw_*) -- opaque object pointers.
     #[link(name = "Network", kind = "framework")]
@@ -126,7 +174,7 @@ mod imp {
     unsafe impl Sync for Monitor {}
 
     impl Monitor {
-        pub(super) fn start(notify: Arc<Notify>, status: Arc<AtomicU8>) -> Self {
+        pub(super) fn start(path_state: Arc<PathState>) -> Self {
             // SAFETY: straightforward FFI -- all pointers are produced by the
             // framework and only passed back to it. Null returns are handled.
             unsafe {
@@ -147,9 +195,9 @@ mod imp {
                 let primed = AtomicBool::new(false);
                 let handler = RcBlock::new(move |path: *mut c_void| {
                     let raw = nw_path_get_status(path);
-                    status.store(raw as u8, Ordering::Relaxed);
+                    path_state.record(raw as u8);
                     if primed.swap(true, Ordering::Relaxed) {
-                        notify.notify_one();
+                        path_state.notify.notify_one();
                     }
                 });
                 nw_path_monitor_set_update_handler(monitor, &handler);
@@ -177,14 +225,13 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    use super::PathState;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU8;
-    use tokio::sync::Notify;
 
     pub(super) struct Monitor;
 
     impl Monitor {
-        pub(super) fn start(_notify: Arc<Notify>, _status: Arc<AtomicU8>) -> Self {
+        pub(super) fn start(_path_state: Arc<PathState>) -> Self {
             Self
         }
     }
@@ -206,6 +253,25 @@ mod tests {
         let w = NetWatcher::spawn();
         let fired = tokio::time::timeout(Duration::from_millis(200), w.changed()).await;
         assert!(fired.is_err(), "changed() resolved without a real path change");
+    }
+
+    #[tokio::test]
+    async fn an_outage_is_remembered_after_the_path_is_back() {
+        let w = NetWatcher::spawn();
+        w.report(2);
+        w.report(1);
+        assert_eq!(w.status(), PathStatus::Satisfied);
+        assert!(w.saw_outage());
+        w.forget_past_outage();
+        assert!(!w.saw_outage());
+    }
+
+    #[tokio::test]
+    async fn an_ongoing_outage_is_not_forgotten() {
+        let w = NetWatcher::spawn();
+        w.report(2);
+        w.forget_past_outage();
+        assert!(w.saw_outage());
     }
 
     #[test]

@@ -8,6 +8,13 @@ protocol interoperate with their neighbors.
 
 ## Unreleased
 
+- **Tunnels come back sooner after a wake.** If the network was not ready on
+  the first try, the tunnel went back to a wait of up to 60s. For 30s after a
+  wake, a recovered network or a key press, it now retries every 2s for as
+  long as the host cannot be reached. A refused login still waits, so a locked
+  screen does not cause a run of failed logins.
+- **Fixed: macOS tunnels missed the network coming back.** A tunnel that was
+  waiting to retry usually ignored the notification and sat out its wait.
 - **One key press brings every tunnel back.** Pressing a key in a
   disconnected client used to wake only that client's tunnel, and a failed
   retry went back to a wait of up to 60s. The key press now reaches every
