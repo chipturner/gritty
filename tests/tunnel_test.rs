@@ -55,6 +55,7 @@ if [ -n "$fwd" ]; then
             echo "fakehost: Permission denied (publickey)." >&2
             exit 255 ;;
         never-bind)
+            : > "$FAKE_SSH_DIR/never-bind-started"
             exec sleep 600 ;;
         slow-bind|*)
             [ "$mode" = slow-bind ] && sleep 2
@@ -97,6 +98,16 @@ impl Fixture {
 
     fn set_mode(&self, mode: &str) {
         fs::write(self.fake.join("mode"), mode).unwrap();
+    }
+
+    /// Write a user config where gritty will look for it, which is under
+    /// `XDG_CONFIG_HOME` on Linux and `~/Library/Application Support` on macOS.
+    fn write_config(&self, body: &str) {
+        for rel in ["gritty", "Library/Application Support/gritty"] {
+            let config_dir = self.dir.path().join(rel);
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::write(config_dir.join("config.toml"), body).unwrap();
+        }
     }
 
     fn env(&self) -> Vec<(&'static str, String)> {
@@ -551,14 +562,13 @@ fn an_ssh_that_never_binds_its_socket_is_replaced() {
     require_socat();
     let mut fx = Fixture::new();
     // The bind deadline is ConnectTimeout plus 10s.
-    let config_dir = fx.dir.path().join("gritty");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(config_dir.join("config.toml"), "[defaults.tunnel]\nconnect-timeout = 5\n").unwrap();
+    fx.write_config("[defaults.tunnel]\nconnect-timeout = 5\n");
     fx.create_foreground();
 
     fx.set_mode("never-bind");
     fx.kill_bridge();
-    fx.wait_logged("ssh tunnel respawned");
+    // The supervisor logs the respawn before the script has read its mode.
+    fx.wait_for_file(&fx.fake.join("never-bind-started"));
     fx.set_mode("ok");
     fx.wait_logged_after(0, "ssh never bound its tunnel socket", Duration::from_secs(25));
     fx.wait_status("healthy");
