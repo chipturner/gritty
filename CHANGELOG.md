@@ -8,6 +8,10 @@ protocol interoperate with their neighbors.
 
 ## Unreleased
 
+- **Fixed: the tunnel killed the ssh it had just started.** After an outage
+  that ran past the 30s health check, the supervisor could see that its new
+  ssh had no socket yet, take the socket for deleted, and log in a second
+  time. A new ssh now gets its connect timeout plus 10s to bind the socket.
 - **`ls` says when a detached session expires.** `Status` now reads
   `detached 2m ago, expires in 3d 23h`. The `Linger` column used to show the
   limit for attached sessions and the time left for detached ones; it is now

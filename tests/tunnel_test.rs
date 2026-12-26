@@ -26,6 +26,8 @@ use common::{GRITTY, require_socat, stderr};
 
 const WAIT: Duration = Duration::from_secs(15);
 const NAME: &str = "fakehost";
+/// The supervisor's `PROBE_INTERVAL` plus slack.
+const PROBE_TICK_WAIT: Duration = Duration::from_secs(40);
 
 /// The scripted ssh. `$FAKE_SSH_DIR/mode` selects behavior for the *next*
 /// invocation; `$FAKE_SSH_DIR/calls` records every argv; a `-L` bridge writes
@@ -47,7 +49,10 @@ if [ -n "$fwd" ]; then
             sleep 0.5; kill $!
             echo "fakehost: Permission denied (publickey)." >&2
             exit 1 ;;
-        *)
+        never-bind)
+            exec sleep 600 ;;
+        slow-bind|*)
+            [ "$mode" = slow-bind ] && sleep 2
             echo $$ > "$FAKE_SSH_DIR/bridge.pid"
             exec socat "UNIX-LISTEN:${fwd%%:*},fork" "UNIX-CONNECT:${fwd#*:}" ;;
     esac
@@ -197,7 +202,11 @@ impl Fixture {
     }
 
     fn wait_status(&self, want: &str) {
-        let deadline = Instant::now() + WAIT;
+        self.wait_status_within(want, WAIT);
+    }
+
+    fn wait_status_within(&self, want: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         loop {
             if self.status().as_deref() == Some(want) {
                 return;
@@ -210,9 +219,15 @@ impl Fixture {
     }
 
     fn wait_logged(&self, marker: &str) {
-        let deadline = Instant::now() + WAIT;
+        self.wait_logged_after(0, marker, WAIT);
+    }
+
+    /// Wait for `marker` in the part of the logs past byte `from`, for a line
+    /// that earlier steps of the test may have logged too.
+    fn wait_logged_after(&self, from: usize, marker: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         loop {
-            if self.all_logs().contains(marker) {
+            if self.all_logs()[from..].contains(marker) {
                 return;
             }
             if Instant::now() >= deadline {
@@ -482,4 +497,62 @@ fn failed_respawns_back_off_and_a_kick_retries_immediately() {
     fx.wait_logged("client kick received during backoff");
     fx.wait_status("healthy");
     assert!(!fx.sidecar("kick").exists(), "kick must be consumed");
+}
+
+#[test]
+fn a_respawned_ssh_is_not_killed_before_it_binds_its_socket() {
+    require_socat();
+    let mut fx = Fixture::new();
+    fx.create_foreground();
+
+    // An outage longer than the 30s probe interval: the waits add up to 31s,
+    // so a probe tick comes due before the last respawn.
+    fx.set_mode("spawn-fail");
+    fx.kill_bridge();
+    fx.wait_logged("respawn: sleeping 8s (backoff)");
+    fx.wait_logged("respawn: sleeping 16s (backoff)");
+    let logged_before_recovery = fx.all_logs().len();
+
+    // The host is back, but its login takes a moment.
+    fx.set_mode("slow-bind");
+    fx.wait_status_within("healthy", PROBE_TICK_WAIT);
+
+    // Counted in the supervisor's log, because an ssh killed at once dies
+    // before the script can record its call.
+    let ssh_spawns_to_recover =
+        fx.all_logs()[logged_before_recovery..].matches("spawning ssh tunnel").count();
+    assert_eq!(ssh_spawns_to_recover, 1, "{}", fx.diagnostics());
+}
+
+#[test]
+fn a_deleted_socket_still_respawns_ssh_after_a_respawn() {
+    require_socat();
+    let mut fx = Fixture::new();
+    fx.create_foreground();
+    fx.kill_bridge();
+    fx.wait_logged("tunnel socket bound");
+    let bridge_calls_before = fx.bridge_calls();
+
+    fs::remove_file(fx.sidecar("sock")).unwrap();
+    fx.wait_logged_after(0, "tunnel socket file is gone", PROBE_TICK_WAIT);
+    fx.wait_status("healthy");
+    assert_eq!(fx.bridge_calls(), bridge_calls_before + 1, "{}", fx.diagnostics());
+}
+
+#[test]
+fn an_ssh_that_never_binds_its_socket_is_replaced() {
+    require_socat();
+    let mut fx = Fixture::new();
+    // The bind deadline is ConnectTimeout plus 10s.
+    let config_dir = fx.dir.path().join("gritty");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.toml"), "[defaults.tunnel]\nconnect-timeout = 5\n").unwrap();
+    fx.create_foreground();
+
+    fx.set_mode("never-bind");
+    fx.kill_bridge();
+    fx.wait_logged("ssh tunnel respawned");
+    fx.set_mode("ok");
+    fx.wait_logged_after(0, "ssh never bound its tunnel socket", Duration::from_secs(25));
+    fx.wait_status("healthy");
 }

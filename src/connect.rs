@@ -414,7 +414,7 @@ async fn wait_for_socket(path: &Path, timeout: Duration) -> anyhow::Result<()> {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(SOCKET_BIND_POLL).await;
     }
 }
 
@@ -467,10 +467,8 @@ fn respawn_now(socket_file_exists: bool, consecutive_failures: u32) -> bool {
 /// kills an SSH whose TCP would have survived a sub-second blip. Waiting
 /// for the burst to settle lets the probe test the post-transition state.
 const NET_PROBE_DEBOUNCE: Duration = Duration::from_millis(500);
-/// A freshly-spawned ssh needs this long to connect and bind its `-L`
-/// forward; a net-change probe failure before then means "not ready yet",
-/// not "broken", so the single-strike kill is suppressed.
-const SPAWN_GRACE: Duration = Duration::from_secs(5);
+/// How often to check whether an ssh has bound its `-L` socket.
+const SOCKET_BIND_POLL: Duration = Duration::from_millis(200);
 /// If wall-clock time advanced this much more than monotonic time across a
 /// backoff sleep, the process was suspended (lid close / Power Nap). Used to
 /// reset the respawn backoff for one immediate attempt on wake, since the
@@ -563,23 +561,22 @@ struct ChildState {
     /// suspend that ended before the backoff sleep started.
     spawned_at_wall: std::time::SystemTime,
     probe_failures: u32,
+    /// Whether this ssh's `-L` socket file has been seen. `spawn_tunnel`
+    /// removes the old file first, so one that exists later is this child's.
+    /// Until then a missing file means "still logging in", and afterwards it
+    /// means someone deleted it.
+    has_bound_socket: bool,
 }
 
 impl ChildState {
-    fn new(child: Child) -> Self {
+    fn new(child: Child, has_bound_socket: bool) -> Self {
         Self {
             child,
             spawned_at: Instant::now(),
             spawned_at_wall: std::time::SystemTime::now(),
             probe_failures: 0,
+            has_bound_socket,
         }
-    }
-
-    /// True once the `-L` forward has had time to bind. Gates the
-    /// net-change single-strike kill: before this, a probe failure means
-    /// "not ready yet", not "broken".
-    fn past_spawn_grace(&self) -> bool {
-        self.uptime() >= SPAWN_GRACE
     }
 
     fn uptime(&self) -> Duration {
@@ -902,7 +899,8 @@ async fn tunnel_monitor(
     let mut probe_ticker = tokio::time::interval(PROBE_INTERVAL);
     probe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     probe_ticker.tick().await; // consume the immediate first tick
-    let mut state = ChildState::new(child);
+    // `run` hands over the first child only after its socket is connectable.
+    let mut state = ChildState::new(child, true);
 
     loop {
         tokio::select! {
@@ -933,8 +931,8 @@ async fn tunnel_monitor(
                 // probe the post-transition state. ssh's ServerAlive* would
                 // self-detect a dead TCP socket in ~6-9s; this gets us to
                 // respawn in ~1.5s instead. Single-strike, but only once
-                // this child is past SPAWN_GRACE (so a fresh ssh whose -L
-                // hasn't bound yet isn't killed by its own startup race).
+                // this child has bound its socket: a failure before that
+                // means "not ready yet", not "broken".
                 ms.net_probe_at = None;
                 if !ms.saw_unsatisfied {
                     info!("debounced network probe: path never went unsatisfied; skipping");
@@ -954,7 +952,7 @@ async fn tunnel_monitor(
                         ms.last_healthy = Some(std::time::SystemTime::now());
                         ms.saw_unsatisfied = false;
                     }
-                    Err(why) if state.past_spawn_grace() => {
+                    Err(why) if state.has_bound_socket => {
                         info!("tunnel probe failed after path change ({why}); killing ssh to respawn");
                         ms.we_killed = true;
                         let _ = state.child.kill().await;
@@ -962,11 +960,24 @@ async fn tunnel_monitor(
                     Err(why) => {
                         info!(
                             uptime_s = state.uptime().as_secs(),
-                            "tunnel probe failed after path change ({why}); ssh still in spawn grace, not killing"
+                            "tunnel probe failed after path change ({why}); ssh has not bound its socket yet, not killing"
                         );
                     }
                 }
                 continue;
+            }
+            _ = tokio::time::sleep(SOCKET_BIND_POLL), if !state.has_bound_socket => {
+                if cfg.local_sock.exists() {
+                    info!(uptime_s = state.uptime().as_secs(), "tunnel socket bound");
+                    state.has_bound_socket = true;
+                } else if state.uptime() >= socket_wait_deadline(cfg.connect_timeout) {
+                    warn!(
+                        uptime_s = state.uptime().as_secs(),
+                        "ssh never bound its tunnel socket; killing it to respawn"
+                    );
+                    ms.we_killed = true;
+                    let _ = state.child.kill().await;
+                }
             }
             _ = probe_ticker.tick() => {
                 if !lock_still_owned(cfg.lock_identity, &cfg.lock_path) {
@@ -981,6 +992,9 @@ async fn tunnel_monitor(
                     return;
                 }
                 refresh_mtimes(&cfg.keep_fresh);
+                if !state.has_bound_socket {
+                    continue;
+                }
                 let socket_file_exists = cfg.local_sock.exists();
                 if !socket_file_exists {
                     warn!(
@@ -1060,8 +1074,11 @@ async fn tunnel_monitor(
                 match respawn_tunnel(&cfg, &stop, &net, &mut ms, died_uptime, woke).await {
                     RespawnResult::NewChild(new_child) => {
                         info!("ssh tunnel respawned");
-                        state = ChildState::new(new_child);
+                        state = ChildState::new(new_child, false);
                         ms.net_probe_at = None;
+                        // The ticker is not polled during a respawn, so a
+                        // tick that came due meanwhile would fire at once.
+                        probe_ticker.reset();
                     }
                     RespawnResult::Exit => return,
                 }

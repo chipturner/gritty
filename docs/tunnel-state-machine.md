@@ -128,8 +128,9 @@ stateDiagram-v2
         Alive --> ProbeFailing: probe failed\n(counter++)
         ProbeFailing --> Alive: next probe ok
         ProbeFailing --> KillingChild: counter >= 2\n(kill ssh; counter resets when the\nreplacement child is installed)
-        Alive --> KillingChild: net path changed\n+ one-shot probe failed\n(macOS only; gated on uptime >= 5s)
-        Alive --> KillingChild: socket file gone\n(definitive; first tick, no strikes)
+        Alive --> KillingChild: net path changed\n+ one-shot probe failed\n(macOS only; gated on socket bound)
+        Alive --> KillingChild: bound socket file gone\n(definitive; first tick, no strikes)
+        Alive --> KillingChild: socket never bound\nwithin socket_wait_deadline
         Alive --> ChildExited: child.wait() returned
         KillingChild --> ChildExited: child.wait() observes kill
 
@@ -319,7 +320,7 @@ kill the remote daemon and its live sessions.
 
 ### Supervisor loop (`tunnel_monitor`)
 
-The monitor runs a `tokio::select!` with five arms:
+The monitor runs a `tokio::select!` with six arms:
 
 - **`stop.cancelled()`** -- kill ssh child and return.
 - **`net.changed()`** (macOS only) -- OS network path changed; record
@@ -335,9 +336,17 @@ The monitor runs a `tokio::select!` with five arms:
   and kill ssh on failure (single-strike). The debounce exists because
   `nw_path_monitor` bursts during wifi renegotiation; probing on the first
   event races the sub-second outage itself. The kill is further gated on
-  `state.past_spawn_grace()` (`uptime >= SPAWN_GRACE`, 5s) -- a fresh ssh
-  whose `-L` hasn't bound yet isn't killed by its own startup race.
-- **`probe_ticker.tick()`** -- every 30s. First, if the local socket *file*
+  `state.has_bound_socket` -- a fresh ssh whose `-L` hasn't bound yet isn't
+  killed by its own startup race.
+- **Socket-bind poll** (`SOCKET_BIND_POLL`, 200ms; only until the current ssh
+  has bound its socket) -- sets `has_bound_socket` once the socket file exists.
+  `spawn_tunnel` removes the old file before it starts ssh, so the file can
+  only belong to this child. An ssh that has not bound within
+  `socket_wait_deadline` is killed and respawned.
+- **`probe_ticker.tick()`** -- every 30s, counted from the latest respawn (a
+  tick that came due during the respawn would otherwise fire at once and find
+  no socket). An ssh that has not bound its socket yet is left alone. For one
+  that has, if the local socket *file*
   no longer exists (external `rm`, a `/tmp` sweeper, a wiped dir), kill ssh
   at once (`respawn_now`): it is listening on an unlinked inode that no
   client can reach, so waiting for strikes only delays the respawn -- this
@@ -496,11 +505,11 @@ These must hold; violating them has in the past caused specific, nasty bugs:
 | Backoff min / max                     | 1s / 60s       | `tunnel_monitor`     | Aggressive first retry (usual case: transient ssh exit 255); cap at 60s to avoid hammering. |
 | `HEALTHY_CHILD_THRESHOLD`             | 30s            | `tunnel_monitor`     | Tunnel alive this long before its next death resets backoff to 1s. |
 | `NET_PROBE_DEBOUNCE`                  | 500ms          | `tunnel_monitor`     | Quiet window after a net path event before probing; `nw_path_monitor` bursts during wifi renegotiation. |
-| `SPAWN_GRACE`                         | 5s             | `tunnel_monitor`     | Net-change single-strike kill is disabled until ssh has been up this long -- an infant ssh isn't killed by its own startup race. |
+| `SOCKET_BIND_POLL`                    | 200ms          | `tunnel_monitor`, `wait_for_socket` | How often to check whether ssh has bound its `-L` socket. No probe can kill an ssh before that. |
 | `SUSPEND_JUMP_THRESHOLD`              | 5s             | `tunnel_monitor`     | Wall-vs-monotonic gap that indicates the process was frozen (suspend). Checked both during a backoff sleep (cuts the sleep short) and across the dead child's lifetime at exit (skips the first sleep entirely). |
 | `SUSPEND_POLL`                        | 2s             | `tunnel_monitor`     | Cadence of the suspend-detect ticker racing the backoff sleep; also the poll rate for the client's `.kick` file. |
 | `SKIP_ENSURE_REMOTE_THRESHOLD`        | 60s            | `tunnel_monitor`     | Respawn skips the ~2s `ensure_remote_ready` re-prime when healthy within this window (wall-clock, so suspend counts). |
-| `socket_wait_deadline(ct)`            | `max(5, ct)+10`s (60s if ct==0) | `wait_for_socket` | Bounds wait-for-socket polling; leaves headroom for ProxyCommand startup and forward setup. |
+| `socket_wait_deadline(ct)`            | `max(5, ct)+10`s (60s if ct==0) | `wait_for_socket`, `tunnel_monitor` | Bounds how long an ssh may take to bind its socket, at startup and after a respawn; leaves headroom for ProxyCommand startup and forward setup. |
 | `remote_exec` outer timeout           | 60s            | `remote_exec`        | Wall-clock ceiling on the whole ssh invocation; ServerAlive covers TCP hangs but not stuck shell profiles. |
 | `disconnect` graceful deadline        | 2s             | `disconnect`         | SIGTERM -> poll for flock release. Escalates to SIGKILL + killpg after. |
 
