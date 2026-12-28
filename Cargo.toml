@@ -52,17 +52,17 @@ directories = "6"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 humansize = "2"
-jiff = "1.0"
+jiff = "1.1"
 libc = "0.2"
 libproc = "0.15.0"
 nix = { version = "0.32", features = ["term", "process", "signal", "fs", "hostname", "user"] }
 opener = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 shlex = "2"
 tempfile = "3"
 terminal_size = "0.4"
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = "1.2"
 tracing = "0.1"
